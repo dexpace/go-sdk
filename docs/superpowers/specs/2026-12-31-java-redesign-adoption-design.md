@@ -60,51 +60,53 @@ the full test suite with `-race`.
 ## 3. Defects found
 
 Each was shown by a test that asserts the correct behaviour and fails on
-`14dd048`. A second reviewer re-ran them and corrected the severities; the ones
+`14dd048`; the linked issues contain it. A second reviewer re-ran them and corrected the severities; the ones
 below are the corrected ones.
 
 ### High
 
-| # | What happens | Fix |
-|---|---|---|
-| H1 | **Credentials follow redirects.** `http.Client` redirects below the pipeline and only knows `Authorization` and `Cookie`. An `X-Api-Key` reaches any other host. Bearer, Basic and Digest reach a subdomain, another port, and plain `http`, despite `ErrInsecureTransport`. A key in the query leaks through `Referer`. | Guard `CheckRedirect` in package `transport`. Off the original origin, forward only headers that describe the message. Refuse `https` → `http`. |
-| H2 | **`Do` writes into the caller's request.** Sending one POST twice repeats its `Idempotency-Key`, so a server drops the second. A second client sends the first client's credential. A nil `Header` panics. | `Request.Next` hands on a private copy. |
-| H3 | **A shared token cache mixes identities.** `WithTokenCache` keys tokens by scope only, so two tenants with the same scopes share a token: tenant B's client sends tenant A's. The docs recommend sharing and give no warning. | Make the identity part of the key. |
-| H4 | **A bearer token is dropped five minutes before it expires.** If the token endpoint is down in that window, every request fails although the token is valid. Tokens that live five minutes or less are fetched for every request. A waiting call ignores its own deadline, and a credential that uses the client it authenticates deadlocks. | Keep using a valid token and refresh it in the background. One shared fetch; each waiter honours its own context. |
-| H5 | **The documented refresh on 401 does not exist.** A revoked token fails every request until it nears expiry. `CLAUDE.md`, `pipeline/stage.go` and the 2026-06-14 spec all claim otherwise. | Reject the token, fetch another, replay once. |
-| H6 | **Transport timeouts are never retried.** They match `context.DeadlineExceeded`, so retry takes them for the caller's deadline. `WithErrors` does not wrap them either. | Ask the caller's context instead of the error. |
-| H7 | **Query secrets leak through error text.** `*url.Error` contains the full URL. It reaches logs, spans and returned errors, next to the redacted `url` attribute. | Redact once, where the transport returns. |
+| # | What happens | Fix | Issue |
+|---|---|---|---|
+| H1 | **Credentials follow redirects.** `http.Client` redirects below the pipeline and only knows `Authorization` and `Cookie`. An `X-Api-Key` reaches any other host. Bearer, Basic and Digest reach a subdomain, another port, and plain `http`, despite `ErrInsecureTransport`. A key in the query leaks through `Referer`. | Guard `CheckRedirect` in package `transport`. Off the original origin, forward only headers that describe the message. Refuse `https` → `http`. | [#21](https://github.com/dexpace/go-sdk/issues/21) |
+| H2 | **`Do` writes into the caller's request.** Sending one POST twice repeats its `Idempotency-Key`, so a server drops the second. A second client sends the first client's credential. A nil `Header` panics. | `Request.Next` hands on a private copy. | [#22](https://github.com/dexpace/go-sdk/issues/22) |
+| H3 | **A shared token cache mixes identities.** `WithTokenCache` keys tokens by scope only, so two tenants with the same scopes share a token: tenant B's client sends tenant A's. The docs recommend sharing and give no warning. | Make the identity part of the key. | [#23](https://github.com/dexpace/go-sdk/issues/23) |
+| H4 | **A bearer token is dropped five minutes before it expires.** If the token endpoint is down in that window, every request fails although the token is valid. Tokens that live five minutes or less are fetched for every request. A waiting call ignores its own deadline, and a credential that uses the client it authenticates deadlocks. | Keep using a valid token and refresh it in the background. One shared fetch; each waiter honours its own context. | [#24](https://github.com/dexpace/go-sdk/issues/24), [#25](https://github.com/dexpace/go-sdk/issues/25) |
+| H5 | **The documented refresh on 401 does not exist.** A revoked token fails every request until it nears expiry. `CLAUDE.md`, `pipeline/stage.go` and the 2026-06-14 spec all claim otherwise. | Reject the token, fetch another, replay once. | [#26](https://github.com/dexpace/go-sdk/issues/26) |
+| H6 | **Transport timeouts are never retried.** They match `context.DeadlineExceeded`, so retry takes them for the caller's deadline. `WithErrors` does not wrap them either. | Ask the caller's context instead of the error. | [#27](https://github.com/dexpace/go-sdk/issues/27) |
+| H7 | **Query secrets leak through error text.** `*url.Error` contains the full URL. It reaches logs, spans and returned errors, next to the redacted `url` attribute. | Redact once, where the transport returns. | [#28](https://github.com/dexpace/go-sdk/issues/28) |
 
 ### Medium
 
-| # | What happens | Fix |
-|---|---|---|
-| M1 | Attempts share headers. A retry sends the first attempt's `Date` and `traceparent`, reuses a digest nonce count, and repeats cookie-jar cookies. | Same change as H2 |
-| M2 | An unkeyed PATCH is sent up to four times after a 500, 502 or 504, as is a POST with idempotency off. After a transport error the same request is refused. This is documented and tested today. | [Decision 2](#8-decisions-needed) |
-| M3 | `Retry-After: 120` is retried after 60 s. A wait longer than the caller's deadline is slept through and the response is lost. Values above about 9.2 billion seconds overflow to no wait. | Return the response instead |
-| M4 | With a body that cannot be replayed, the caller gets "body is not replayable" instead of the server's 503, after waiting out the backoff. | Check before discarding the response |
-| M5 | Errors that cannot succeed are retried: a non-HTTPS URL, a bad certificate, a refused redirect (one loop sends 40 requests). | Treat as final |
-| M6 | If a policy fails before sending, the request body is never closed. A goroutine feeding an `io.Pipe` hangs for good. | Close it in `Do`, as `http.Client` does |
-| M7 | `DEXPACE_HTTP_TIMEOUT` also limits reading the body, so it cuts downloads and event streams. A malformed value such as `30` silently means no timeout. | Map it to the header timeout; report bad values |
-| M8 | Link pagination: a comma in a quoted parameter ends the walk with no error, so items go missing. Relative links fail. A next link on another origin receives the credential. | Quote-aware parser, resolve links, `ErrCrossOriginLink` |
-| M9 | Event streams reconnect forever, with no error, on a 204, an HTML page or an oversized event. `retry:` and `id:` fields without data are lost. | Follow the WHATWG rules |
-| M10 | Error bodies are cut at 8 KiB, so `DecodeInto` fails with a misleading JSON error. `Error()` prints the whole body, control characters included. | 1 MiB cap, say when a body was cut, print at most 1 KiB, quoted |
-| M11 | `WithCredential(nil)` sends anonymous requests. A nil policy panics on the first request, not at construction. | Panic in the constructor |
-| M12 | Digest does not escape user names, so `CORP\alice` can never log in. It also answers and caches a challenge that came from another origin. | Escape; ignore foreign challenges |
+| # | What happens | Fix | Issue |
+|---|---|---|---|
+| M1 | Attempts share headers. A retry sends the first attempt's `Date` and `traceparent`, reuses a digest nonce count, and repeats cookie-jar cookies. | Same change as H2 | [#29](https://github.com/dexpace/go-sdk/issues/29) |
+| M2 | An unkeyed PATCH is sent up to four times after a 500, 502 or 504, as is a POST with idempotency off. After a transport error the same request is refused. This is documented and tested today. | [Decision 2](#8-decisions-needed) | [#57](https://github.com/dexpace/go-sdk/issues/57) |
+| M3 | `Retry-After: 120` is retried after 60 s. A wait longer than the caller's deadline is slept through and the response is lost. Values above about 9.2 billion seconds overflow to no wait. | Return the response instead | [#30](https://github.com/dexpace/go-sdk/issues/30) |
+| M4 | With a body that cannot be replayed, the caller gets "body is not replayable" instead of the server's 503, after waiting out the backoff. | Check before discarding the response | [#31](https://github.com/dexpace/go-sdk/issues/31) |
+| M5 | Errors that cannot succeed are retried: a non-HTTPS URL, a bad certificate, a refused redirect (one loop sends 40 requests). | Treat as final | [#32](https://github.com/dexpace/go-sdk/issues/32) |
+| M6 | If a policy fails before sending, the request body is never closed. A goroutine feeding an `io.Pipe` hangs for good. | Close it in `Do`, as `http.Client` does | [#33](https://github.com/dexpace/go-sdk/issues/33) |
+| M7 | `DEXPACE_HTTP_TIMEOUT` also limits reading the body, so it cuts downloads and event streams. A malformed value such as `30` silently means no timeout. | Map it to the header timeout; report bad values | [#34](https://github.com/dexpace/go-sdk/issues/34), [#35](https://github.com/dexpace/go-sdk/issues/35) |
+| M8 | Link pagination: a comma in a quoted parameter ends the walk with no error, so items go missing. Relative links fail. A next link on another origin receives the credential. | Quote-aware parser, resolve links, `ErrCrossOriginLink` | [#36](https://github.com/dexpace/go-sdk/issues/36), [#37](https://github.com/dexpace/go-sdk/issues/37), [#38](https://github.com/dexpace/go-sdk/issues/38) |
+| M9 | Event streams reconnect forever, with no error, on a 204, an HTML page or an oversized event. `retry:` and `id:` fields without data are lost. | Follow the WHATWG rules | [#39](https://github.com/dexpace/go-sdk/issues/39), [#40](https://github.com/dexpace/go-sdk/issues/40) |
+| M10 | Error bodies are cut at 8 KiB, so `DecodeInto` fails with a misleading JSON error. `Error()` prints the whole body, control characters included. | 1 MiB cap, say when a body was cut, print at most 1 KiB, quoted | [#41](https://github.com/dexpace/go-sdk/issues/41), [#45](https://github.com/dexpace/go-sdk/issues/45) |
+| M11 | `WithCredential(nil)` sends anonymous requests. A nil policy panics on the first request, not at construction. | Panic in the constructor | [#42](https://github.com/dexpace/go-sdk/issues/42) |
+| M12 | Digest does not escape user names, so `CORP\alice` can never log in. It also answers and caches a challenge that came from another origin. | Escape; ignore foreign challenges | [#43](https://github.com/dexpace/go-sdk/issues/43), [#44](https://github.com/dexpace/go-sdk/issues/44) |
 
 ### Low
 
-- A policy that calls `Next` again without rewinding can send an empty body that the server accepts with a 200.
-- Bearer overwrites a caller's `Authorization`; the other three auth policies keep it.
-- Setting two auth options silently drops one.
-- Credentials print in clear through `fmt` and `slog`.
-- `return httperr.FromResponse(resp)` yields a non-nil error on success.
-- A cancel during backoff is reported as the previous transport error.
-- `EventStream` ignores the request's own context.
-- `WithLogging(nil)` freezes `slog.Default()` at construction.
-- `WithRedirectPolicy` removes the redirect cap.
-- `If-None-Match: *` cannot be expressed with package `conditions`.
-- The docs say typed errors cover "non-2xx"; the code does 4xx and 5xx, which is right.
+- A policy that calls `Next` again without rewinding can send an empty body that the server accepts with a 200. ([#46](https://github.com/dexpace/go-sdk/issues/46))
+- Bearer overwrites a caller's `Authorization`; the other three auth policies keep it. ([#47](https://github.com/dexpace/go-sdk/issues/47))
+- Setting two auth options silently drops one. ([#48](https://github.com/dexpace/go-sdk/issues/48))
+- Credentials print in clear through `fmt` and `slog`. ([#49](https://github.com/dexpace/go-sdk/issues/49))
+- `return httperr.FromResponse(resp)` yields a non-nil error on success. ([#50](https://github.com/dexpace/go-sdk/issues/50))
+- A cancel during backoff is reported as the previous transport error. ([#51](https://github.com/dexpace/go-sdk/issues/51))
+- `EventStream` ignores the request's own context. ([#53](https://github.com/dexpace/go-sdk/issues/53))
+- `WithLogging(nil)` reads `slog.Default()` once, at construction. A client built before the program sets up slog logs without attributes, or to the old logger. ([#54](https://github.com/dexpace/go-sdk/issues/54))
+- A stalled error body delays a retry without a time limit. ([#52](https://github.com/dexpace/go-sdk/issues/52))
+- A policy or transport that returns no response causes a panic in another package. ([#56](https://github.com/dexpace/go-sdk/issues/56))
+- `WithRedirectPolicy` removes the redirect cap. ([#55](https://github.com/dexpace/go-sdk/issues/55))
+- `If-None-Match: *` cannot be expressed with package `conditions`. ([#68](https://github.com/dexpace/go-sdk/issues/68))
+- The docs say typed errors cover "non-2xx"; the code does 4xx and 5xx, which is right. ([#77](https://github.com/dexpace/go-sdk/issues/77))
 
 ## 4. Proposed API
 
@@ -276,6 +278,19 @@ its regression tests.
 H1 and H3 are the ones to ship soonest, and neither has to wait for the new API.
 H1 changes no signature. For H3, the new constructor can be added and the old one
 deprecated.
+
+### Issues for the proposals
+
+| Proposal | Issue |
+|---|---|
+| New layout | [#59](https://github.com/dexpace/go-sdk/issues/59), [#60](https://github.com/dexpace/go-sdk/issues/60) |
+| `Client.With` | [#61](https://github.com/dexpace/go-sdk/issues/61) |
+| `retry.WithMaxRetries`, `OnRetry`, `ShouldRetry`, net/http's idempotency marker | [#62](https://github.com/dexpace/go-sdk/issues/62), [#63](https://github.com/dexpace/go-sdk/issues/63), [#64](https://github.com/dexpace/go-sdk/issues/64), [#65](https://github.com/dexpace/go-sdk/issues/65) |
+| Metrics interfaces, span attributes, cost of disabled logging | [#58](https://github.com/dexpace/go-sdk/issues/58), [#66](https://github.com/dexpace/go-sdk/issues/66), [#67](https://github.com/dexpace/go-sdk/issues/67) |
+| `serde.DecodeResponse`, unused codec interfaces | [#71](https://github.com/dexpace/go-sdk/issues/71), [#72](https://github.com/dexpace/go-sdk/issues/72) |
+| `formdata.FileAt` | [#70](https://github.com/dexpace/go-sdk/issues/70) |
+| URL fragments in logs | [#69](https://github.com/dexpace/go-sdk/issues/69) |
+| Conformance kit, timing tests, allocation limits, Go 1.27 in CI | [#73](https://github.com/dexpace/go-sdk/issues/73), [#74](https://github.com/dexpace/go-sdk/issues/74), [#75](https://github.com/dexpace/go-sdk/issues/75), [#76](https://github.com/dexpace/go-sdk/issues/76) |
 
 ## 8. Decisions needed
 
