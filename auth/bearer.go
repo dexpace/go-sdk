@@ -46,7 +46,7 @@ func NewBearerTokenPolicy(cred TokenCredential, scopes ...string) *BearerTokenPo
 	return &BearerTokenPolicy{
 		cred:  cred,
 		scope: slices.Clone(scopes),
-		key:   privateCacheKey(scopes),
+		key:   privateCacheKey,
 		cache: NewInMemoryTokenCache(),
 	}
 }
@@ -58,9 +58,15 @@ func NewBearerTokenPolicy(cred TokenCredential, scopes ...string) *BearerTokenPo
 // The cache key combines the scopes with an automatically derived identity of
 // cred salted per process, so policies sharing a cache reuse a token only when
 // constructed with the same credential in the same process and never mix tokens
-// across different credentials or across processes. Non-comparable credentials
-// (such as functions or structs containing slices or maps) are given a fresh
-// isolated key per policy. Raw credential values never appear in cache keys.
+// across different credentials or across processes. Raw credential values never
+// appear in cache keys.
+//
+// Credentials are the same when they are equal under ==. Two pointers to equal
+// contents are different credentials. A credential that is nil, that cannot be
+// compared (a function, or a struct containing slices or maps), or that holds an
+// unsafe.Pointer or a pointer to memory not managed by Go is given a fresh key
+// per policy and never reuses a token. To benefit from a shared cache, construct
+// one credential, typically a pointer, and pass it to every policy.
 //
 // Because auto-derived keys change on every process start, an external or
 // on-disk cache populated by this constructor is read only by the process that
@@ -88,6 +94,14 @@ func NewBearerTokenPolicyWithCache(cred TokenCredential, cache TokenCache, scope
 // policies constructed with the same identity and scopes share cached tokens.
 // Named keys live in a separate domain from keys produced by
 // [NewBearerTokenPolicyWithCache] and cannot collide with them.
+//
+// A cached token is used until it nears expiry, even if cred has changed since it
+// was stored. A token with a zero ExpiresOn is therefore never replaced; use a new
+// identity when rotating a credential that returns such tokens, for example a
+// [StaticToken].
+//
+// To install the policy in a dexpace.Client, pass it to dexpace.WithPolicyBefore
+// with pipeline.StageAuth in place of dexpace.WithCredential.
 //
 // NewCachedBearerTokenPolicy panics if cache is nil, identity is empty, or cred
 // is nil, which are programming errors.
