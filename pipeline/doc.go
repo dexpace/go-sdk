@@ -14,9 +14,17 @@
 // between attempts.
 //
 // The design intentionally leans on the standard library: requests and responses
-// are net/http types, and *http.Client satisfies [Transporter] through the thin
-// adapter in package transport. This package adds the composition seam, not a
-// replacement for net/http.
+// are net/http types, and *http.Client satisfies [Transporter] directly (or
+// through the thin adapter in package transport). This package adds the
+// composition seam, not a replacement for net/http.
+//
+// # Redirect handling
+//
+// net/http follows redirects below the pipeline. [New] and [NewStaged] guard an
+// *http.Client passed to them, so that credentials stay on their origin and off
+// plaintext connections. Package [github.com/dexpace/go-sdk/transport] documents
+// the rules and what they do not cover, notably a custom [Transporter] that wraps
+// its own *http.Client.
 //
 // # Stage ordering
 //

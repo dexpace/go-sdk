@@ -55,6 +55,12 @@ type config struct {
 // WithTransport sets the terminal transport. When unset, the default net/http
 // transport ([github.com/dexpace/go-sdk/transport.New]) is used. Useful for
 // tests (a stub transporter) or to share a tuned *http.Client.
+//
+// An *http.Client passed directly gets the same redirect protections as one
+// passed to [github.com/dexpace/go-sdk/transport.WithClient]: they apply to a
+// shallow copy, and later changes to the caller's client have no effect. A custom
+// [pipeline.Transporter] that wraps its own *http.Client is responsible for its
+// own redirect policy.
 func WithTransport(t pipeline.Transporter) Option {
 	return func(c *config) { c.transport = t }
 }

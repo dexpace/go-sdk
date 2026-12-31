@@ -46,7 +46,7 @@ standard library.
 | Package | Responsibility |
 |---|---|
 | [`pipeline`](./pipeline) | The `Policy` / `Transporter` contract and the `Pipeline` that runs an ordered policy chain over an `*http.Request`. `Request.Next` advances the chain; `Request.RewindBody` replays the body for retries. |
-| [`transport`](./transport) | The default `net/http`-backed `Transporter` that terminates a pipeline. |
+| [`transport`](./transport) | The default `net/http`-backed `Transporter` that terminates a pipeline. Keeps credentials on their origin when a redirect leaves it, and refuses HTTPS downgrades. |
 | [`retry`](./retry) | Retry policy — exponential backoff with full jitter, `Retry-After`, body rewind. |
 | [`idempotency`](./idempotency) | Idempotency-key policy (default-on for POST). |
 | [`auth`](./auth) | `TokenCredential` contract and `BearerTokenPolicy` (HTTPS-only, cached). |
@@ -119,6 +119,14 @@ stripped and query values are redacted unless allowlisted with
   `DEXPACE_USER_AGENT`, `DEXPACE_MAX_RETRIES` (0 or negative disables retries),
   `DEXPACE_RETRY_BASE_DELAY`, `DEXPACE_HTTP_TIMEOUT` (default transport only) — for
   settings not set explicitly; explicit options always win.
+
+Credentials stay on the origin they were meant for. When a redirect leaves it (another
+host, subdomain, port or scheme), credentials, cookies, `Referer` and custom headers are
+dropped, and a redirect from `https` to `http` fails with `transport.ErrHTTPSDowngrade`.
+This also holds for an `*http.Client` passed to `WithTransport` or `pipeline.New`.
+`transport.WithRedirectPolicy`, or the client's own `CheckRedirect`, can put a header back
+for a trusted host. Package [`transport`](./transport) lists the headers that are
+forwarded and what is not covered, such as the body of a 307 or 308.
 
 ### Streaming
 
