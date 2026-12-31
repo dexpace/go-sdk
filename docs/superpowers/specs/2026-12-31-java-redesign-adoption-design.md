@@ -1,7 +1,7 @@
 # Adopting the Java redesign in Go — analysis and design
 
 **Date:** 2026-12-31
-**Status:** Proposed, revised after an independent review ([§10](#10-review-record)); needs the maintainer's decisions in [§8](#8-decisions-needed)
+**Status:** Approved by the maintainer on 2026-12-31 with the decisions in [§8](#8-decisions); revised after an independent review ([§10](#10-review-record))
 **Tracking:** [#78](https://github.com/dexpace/go-sdk/issues/78)
 **Source:** `dexpace/java-sdk` #601 ("replace the step pipeline with plugins and one engine") and its follow-ups #607–#614, read at `a3e09f01`
 **Checked against:** this repository at `14dd048`, on Go 1.27.5 and 1.26.0
@@ -19,9 +19,9 @@ turned up real bugs:
    drove the Java redesign, including credentials that leave their origin on a
    redirect. [§3](#3-defects-found) lists them. All of the high and medium ones can be
    fixed with today's signatures.
-2. **Decide the new layout separately.** One exported struct, `pipeline.Chain`, could
-   replace nine stages, with each feature package providing its own option. That is a
-   simpler API, but no fix depends on it, and it needs its own release.
+2. **Then move to the new layout, in its own release.** One exported struct,
+   `pipeline.Chain`, replaces nine stages, and each feature package provides its own
+   option. That is a simpler API, but no fix depends on it.
 
 An earlier version of this document tied the two together and gave a wrong reason for
 the break: it said packages outside this module cannot provide options. They can.
@@ -46,7 +46,7 @@ the break: it said packages outside this module cannot provide options. They can
 | Bearer cache: one shared fetch, refresh ahead, each waiter keeps its deadline; evict and replay on 401 | **Adopt** | Go documents the 401 part but never implemented it. It needs the rules in [§4](#bearer-tokens) |
 | `Authenticator` and `SecurityRequirement` | **Adapt** | Auth options for different headers add up; for the same header the last wins |
 | 11 typed events and a `Monitor` plugin | **`retry.Options.OnRetry` only** | Token fetches and connections can be observed from Go already. Redirect hops cannot; logs and spans should show the final URL when it differs |
-| Metrics SPI removed from core | **Adopt** | [Decision 3](#8-decisions-needed) |
+| Metrics SPI removed from core | **Adopt** | [Decision 3](#8-decisions) |
 | Call span plus attempt spans | **Fix attempt spans** | The application starts the call span, since only it knows the operation name |
 | Logging levels, header and body logging | **Reject** | Fix what logging does today instead |
 | Error body cap of 1 MiB; typed exception per status | **Take the cap** | `errors.As` and `StatusCode` cover the rest |
@@ -83,7 +83,7 @@ below are the corrected ones.
 | # | What happens | Fix | Issue |
 |---|---|---|---|
 | M1 | Attempts share headers. A retry sends the first attempt's `Date` and `traceparent`, reuses a digest nonce count, and repeats cookie-jar cookies. | Same change as H2 | [#29](https://github.com/dexpace/go-sdk/issues/29) |
-| M2 | An unkeyed PATCH is sent up to four times after a 500, 502 or 504, as is a POST with idempotency off. After a transport error the same request is refused. This is documented and tested today. | [Decision 2](#8-decisions-needed) | [#57](https://github.com/dexpace/go-sdk/issues/57) |
+| M2 | An unkeyed PATCH is sent up to four times after a 500, 502 or 504, as is a POST with idempotency off. After a transport error the same request is refused. This is documented and tested today. | [Decision 2](#8-decisions) | [#57](https://github.com/dexpace/go-sdk/issues/57) |
 | M3 | `Retry-After: 120` is retried after 60 s. A wait longer than the caller's deadline is slept through and the response is lost. Values above about 9.2 billion seconds overflow to no wait. | Return the response instead; a separate `MaxWait` for this limit | [#30](https://github.com/dexpace/go-sdk/issues/30) |
 | M4 | With a body that cannot be replayed, the caller gets "body is not replayable" instead of the server's 503, after waiting out the backoff. | Check before discarding the response | [#31](https://github.com/dexpace/go-sdk/issues/31) |
 | M5 | Errors that cannot succeed are retried: a non-HTTPS URL, a bad certificate, a refused redirect (one loop sends 40 requests). | Treat as final | [#32](https://github.com/dexpace/go-sdk/issues/32) |
@@ -236,7 +236,7 @@ What the review changed in this shape:
 | `WithPolicies` | `pipeline.Observe` keeps the place; `pipeline.PerAttempt` for policies that change the request |
 | `WithPolicyBefore`, `WithPolicyAfter`, `NewStaged` | `pipeline.PerCall`, `pipeline.PerAttempt`, `pipeline.New` |
 | `WithRedactionAllowlist` | Pass a `Redactor` to logging and tracing |
-| `WithMetrics` and the `Meter` types | A `pipeline.Observe` policy, or a metrics `RoundTripper` ([decision 3](#8-decisions-needed)) |
+| `WithMetrics` and the `Meter` types | A `pipeline.Observe` policy, or a metrics `RoundTripper` ([decision 3](#8-decisions)) |
 | `Client.EventStream(ctx, req)` | `sse.Open(client, req.WithContext(ctx))`; without `WithContext` the stream can no longer be cancelled |
 | `httperr.FromResponse` returns `*ResponseError` | Returns `error` |
 | `serde.JSON`, `Marshaler`, `Unmarshaler`, `Serde` | `encoding/json`; nothing accepted these interfaces |
@@ -283,7 +283,7 @@ unnoticed.
   A loopback round trip takes about 45 µs. This is the price of H2 and M1.
 - **Behaviour changes to announce with the fixes:**
   - Redirects to a subdomain or another port lose custom headers and credentials, and a redirect from https to http fails. `transport.WithRedirectPolicy` can put a header back.
-  - A 500, 502 or 504 no longer re-sends an unkeyed POST or PATCH ([decision 2](#8-decisions-needed)). No write is re-sent for the answer to its redirect target.
+  - A 500, 502 or 504 no longer re-sends an unkeyed POST or PATCH ([decision 2](#8-decisions)). No write is re-sent for the answer to its redirect target.
   - A timed-out attempt is now retried, so a call without a context deadline can take several times the timeout.
   - A `Retry-After` longer than `MaxWait` returns the response at once.
   - Re-sending the same failed request object gets a new idempotency key, unless the caller sets one.
@@ -312,8 +312,8 @@ entry belong to each pull request.
    6. Options that carry their constructor, `Client.With`, and the other additions.
    7. Logging and tracing.
    8. Conformance kit, timing tests, allocation limits, Go 1.27 in CI.
-3. **The breaks (v0.3.0), if wanted:** the new layout ([#82](https://github.com/dexpace/go-sdk/issues/82), [#60](https://github.com/dexpace/go-sdk/issues/60)) together with
-   [#50](https://github.com/dexpace/go-sdk/issues/50), [#53](https://github.com/dexpace/go-sdk/issues/53) and [#72](https://github.com/dexpace/go-sdk/issues/72), so that users move once.
+3. **The breaks (v0.3.0):** the new layout ([#82](https://github.com/dexpace/go-sdk/issues/82), [#60](https://github.com/dexpace/go-sdk/issues/60)) together with
+   [#50](https://github.com/dexpace/go-sdk/issues/50), [#53](https://github.com/dexpace/go-sdk/issues/53), [#58](https://github.com/dexpace/go-sdk/issues/58) and [#72](https://github.com/dexpace/go-sdk/issues/72), so that users move once.
 
 ### Issues for the proposals
 
@@ -329,23 +329,25 @@ entry belong to each pull request.
 | URL fragments in logs | [#69](https://github.com/dexpace/go-sdk/issues/69) |
 | Conformance kit, timing tests, allocation limits, Go 1.27 in CI | [#73](https://github.com/dexpace/go-sdk/issues/73), [#74](https://github.com/dexpace/go-sdk/issues/74), [#75](https://github.com/dexpace/go-sdk/issues/75), [#76](https://github.com/dexpace/go-sdk/issues/76) |
 
-## 8. Decisions needed
+## 8. Decisions
 
-1. **After the fixes, move to the new layout?** Recommended: yes, as its own release, but
-   this is a judgement about API quality, not a need.
+Taken by the maintainer on 2026-12-31.
+
+1. **The new layout is built after the fixes, as its own release** ([#82](https://github.com/dexpace/go-sdk/issues/82), [#60](https://github.com/dexpace/go-sdk/issues/60)). It is a
+   judgement about API quality, not a need.
    *For:* nine stages and most of the 20 root options become one struct and a few
    functions; each option is documented next to its feature; a client's parts can be read
    and replaced; about 300 fewer lines. No users are known, so it is cheap now.
    *Against:* no defect needs it; it saves almost no bytes over options that carry their
    constructor; and the review found several mistakes in the first version of the shape,
    so it should not be hurried.
-2. **Stop re-sending unkeyed writes after 500, 502 and 504?** Recommended: yes. A failed
+2. **Unkeyed writes are no longer re-sent after 500, 502 and 504** ([#57](https://github.com/dexpace/go-sdk/issues/57)). A failed
    call is visible; a duplicate write is not. It makes Go stricter than Java and than
    azcore, and reverses a documented, tested choice. `ShouldRetry`, or an idempotency key,
    opts back in.
-3. **Delete the metrics interfaces?** Recommended: yes, with less conviction. They work, but
-   lack attributes OpenTelemetry expects, and a metrics policy is short. Keeping them costs
-   no bytes once options carry their constructor.
+3. **The metrics interfaces are deleted** in the same release as the new layout
+   ([#58](https://github.com/dexpace/go-sdk/issues/58)). They work, but lack attributes OpenTelemetry expects, and a metrics policy
+   is short.
 
 ## 9. Deferred
 
