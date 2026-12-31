@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -201,21 +202,32 @@ func (c *recordingCache) lastKey() string {
 	return c.getKeys[len(c.getKeys)-1]
 }
 
-func doBearerRequest(t *testing.T, p *auth.BearerTokenPolicy) string {
-	t.Helper()
-
+func runBearerRequest(p *auth.BearerTokenPolicy) (string, error) {
 	var authz string
 	transport := transporterFunc(func(req *http.Request) (*http.Response, error) {
 		authz = req.Header.Get(header.Authorization)
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
 	})
 	pl := pipeline.New(transport, p)
-	req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+	req, err := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+	if err != nil {
+		return "", err
+	}
 	resp, err := pl.Do(req)
+	if err != nil {
+		return "", err
+	}
+	_ = resp.Body.Close()
+	return authz, nil
+}
+
+func doBearerRequest(t *testing.T, p *auth.BearerTokenPolicy) string {
+	t.Helper()
+
+	authz, err := runBearerRequest(p)
 	if err != nil {
 		t.Fatalf("Do: %v", err)
 	}
-	_ = resp.Body.Close()
 	return authz
 }
 
@@ -319,6 +331,33 @@ func (c unsafePtrFieldCred) GetToken(context.Context, auth.TokenRequestOptions) 
 	return auth.AccessToken{Token: c.token}, nil
 }
 
+type reflectTypeCred struct {
+	token string
+	typ   reflect.Type
+}
+
+func (c reflectTypeCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{Token: c.token}, nil
+}
+
+type reflectValueCred struct {
+	token string
+	val   reflect.Value
+}
+
+func (c reflectValueCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{Token: c.token}, nil
+}
+
+type bytePtrCred struct {
+	token string
+	ptr   *byte
+}
+
+func (c bytePtrCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{Token: c.token}, nil
+}
+
 var (
 	globalCredA = &countingCredential{token: "global-a", exp: time.Now().Add(time.Hour)}
 	globalCredB = &countingCredential{token: "global-b", exp: time.Now().Add(time.Hour)}
@@ -373,26 +412,32 @@ func TestBearerSharedCacheReusesValueAndComparableStructCredentials(t *testing.T
 		t.Fatalf("cache.Set called %d times, want 1", len(cache.setKeys))
 	}
 
-	// Comparable struct credential: blank field ignored, -0.0 == +0.0.
+	// Comparable struct credential: blank field ignored (distinct _ int values
+	// 1 vs 2 via unkeyed literals), -0.0 == +0.0.
 	c1 := comparableStructCred{
-		tenant: "s1",
-		role:   2,
-		active: true,
-		flags:  7,
-		ratio:  0,
-		cmplx:  complex(0, 0),
-		fixed:  [2]byte{1, 2},
-		extra:  int(5),
+		1,
+		"s1",
+		2,
+		true,
+		7,
+		0,
+		complex(0, 0),
+		[2]byte{1, 2},
+		int(5),
 	}
 	c2 := comparableStructCred{
-		tenant: "s1",
-		role:   2,
-		active: true,
-		flags:  7,
-		ratio:  math.Copysign(0, -1),
-		cmplx:  complex(math.Copysign(0, -1), math.Copysign(0, -1)),
-		fixed:  [2]byte{1, 2},
-		extra:  int(5),
+		2,
+		"s1",
+		2,
+		true,
+		7,
+		math.Copysign(0, -1),
+		complex(math.Copysign(0, -1), math.Copysign(0, -1)),
+		[2]byte{1, 2},
+		int(5),
+	}
+	if c1 != c2 {
+		t.Fatal("c1 and c2 should compare equal under Go ==")
 	}
 	doBearerRequest(t, auth.NewBearerTokenPolicyWithCache(c1, cache, "api"))
 	sk1 := cache.lastKey()
@@ -802,7 +847,11 @@ func TestBearerSharedCacheConcurrent(t *testing.T) {
 			defer wg.Done()
 			cred := creds[idx%len(creds)]
 			p := auth.NewBearerTokenPolicyWithCache(cred, cache, "api")
-			got := doBearerRequest(t, p)
+			got, err := runBearerRequest(p)
+			if err != nil {
+				t.Errorf("goroutine %d Do: %v", idx, err)
+				return
+			}
 			want := "Bearer " + cred.token
 			if got != want {
 				t.Errorf("goroutine %d got %q, want %q", idx, got, want)
@@ -815,5 +864,66 @@ func TestBearerSharedCacheConcurrent(t *testing.T) {
 		if c.calls < 1 {
 			t.Errorf("cred[%d].calls = %d, want >= 1", i, c.calls)
 		}
+	}
+}
+
+func TestBearerSharedCacheNonHeapPointerCredentialsDoNotCrashAndIsolate(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		credA auth.TokenCredential
+		wantA string
+		credB auth.TokenCredential
+		wantB string
+	}{
+		{
+			name:  "reflect.Type in .rodata",
+			credA: reflectTypeCred{token: "type-a", typ: reflect.TypeFor[int]()},
+			wantA: "Bearer type-a",
+			credB: reflectTypeCred{token: "type-b", typ: reflect.TypeFor[int]()},
+			wantB: "Bearer type-b",
+		},
+		{
+			name:  "reflect.Value in .rodata",
+			credA: reflectValueCred{token: "val-a", val: reflect.ValueOf("hello")},
+			wantA: "Bearer val-a",
+			credB: reflectValueCred{token: "val-b", val: reflect.ValueOf((*int)(nil))},
+			wantB: "Bearer val-b",
+		},
+		{
+			name:  "unsafe.StringData literal in .rodata",
+			credA: bytePtrCred{token: "lit-a", ptr: unsafe.StringData("literal")}, //nolint:gosec // G103: intentionally testing that a .rodata pointer does not crash key derivation.
+			wantA: "Bearer lit-a",
+			credB: bytePtrCred{token: "lit-b", ptr: unsafe.StringData("literal")}, //nolint:gosec // G103: intentionally testing that a .rodata pointer does not crash key derivation.
+			wantB: "Bearer lit-b",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cache := newRecordingCache()
+
+			if got := doBearerRequest(t, auth.NewBearerTokenPolicyWithCache(tc.credA, cache, "api")); got != tc.wantA {
+				t.Fatalf("credA got %q, want %q", got, tc.wantA)
+			}
+			kA1 := cache.lastKey()
+
+			if got := doBearerRequest(t, auth.NewBearerTokenPolicyWithCache(tc.credB, cache, "api")); got != tc.wantB {
+				t.Fatalf("credB got %q, want %q", got, tc.wantB)
+			}
+			kB := cache.lastKey()
+
+			if got := doBearerRequest(t, auth.NewBearerTokenPolicyWithCache(tc.credA, cache, "api")); got != tc.wantA {
+				t.Fatalf("credA second policy got %q, want %q", got, tc.wantA)
+			}
+			kA2 := cache.lastKey()
+
+			if kA1 == kA2 || kA1 == kB || kA2 == kB {
+				t.Fatalf("non-heap pointer credentials did not produce isolated keys: (%q, %q, %q)", kA1, kA2, kB)
+			}
+		})
 	}
 }

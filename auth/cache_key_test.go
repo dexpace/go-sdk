@@ -5,9 +5,11 @@ package auth
 
 import (
 	"context"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
+	"unsafe"
 	"weak"
 )
 
@@ -26,6 +28,33 @@ type gcChanCred struct {
 
 func (gcChanCred) GetToken(context.Context, TokenRequestOptions) (AccessToken, error) {
 	return AccessToken{Token: "chan"}, nil
+}
+
+type reflectTypeCred struct {
+	token string
+	typ   reflect.Type
+}
+
+func (c reflectTypeCred) GetToken(context.Context, TokenRequestOptions) (AccessToken, error) {
+	return AccessToken{Token: c.token}, nil
+}
+
+type reflectValueCred struct {
+	token string
+	val   reflect.Value
+}
+
+func (c reflectValueCred) GetToken(context.Context, TokenRequestOptions) (AccessToken, error) {
+	return AccessToken{Token: c.token}, nil
+}
+
+type bytePtrCred struct {
+	token string
+	ptr   *byte
+}
+
+func (c bytePtrCred) GetToken(context.Context, TokenRequestOptions) (AccessToken, error) {
+	return AccessToken{Token: c.token}, nil
 }
 
 func waitUntil(t *testing.T, cond func() bool, msg string) {
@@ -104,6 +133,7 @@ func TestPointerCredentialIsCollectedAndCleanedUp(t *testing.T) {
 		if got := reg.ptrCount(); got != 1 {
 			t.Fatalf("ptrCount while live = %d, want 1", got)
 		}
+		runtime.KeepAlive(cred)
 		return wp
 	}
 
@@ -142,6 +172,7 @@ func TestChanCredentialIsCollectedAndCleanedUp(t *testing.T) {
 		if got := reg.ptrCount(); got != 1 {
 			t.Fatalf("ptrCount while live = %d, want 1", got)
 		}
+		runtime.KeepAlive(cred)
 	}
 
 	makeAndDrop()
@@ -203,4 +234,56 @@ func TestPointerIDCleanupUnderChurn(t *testing.T) {
 	waitUntil(t, func() bool {
 		return reg.ptrCount() == 0
 	}, "ID registry retained entries after churned pointer credentials were collected")
+}
+
+func TestNonHeapPointerCredentialsDoNotCrashAndIsolate(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		credA TokenCredential
+		credB TokenCredential
+	}{
+		{
+			name:  "reflect.Type in .rodata",
+			credA: reflectTypeCred{token: "type-a", typ: reflect.TypeFor[int]()},
+			credB: reflectTypeCred{token: "type-b", typ: reflect.TypeFor[string]()},
+		},
+		{
+			name:  "reflect.Value in .rodata",
+			credA: reflectValueCred{token: "val-a", val: reflect.ValueOf("hello")},
+			credB: reflectValueCred{token: "val-b", val: reflect.ValueOf((*int)(nil))},
+		},
+		{
+			name:  "unsafe.StringData literal in .rodata",
+			credA: bytePtrCred{token: "lit-a", ptr: unsafe.StringData("literal")}, //nolint:gosec // G103: intentionally testing that a .rodata pointer does not crash key derivation.
+			credB: bytePtrCred{token: "lit-b", ptr: unsafe.StringData("literal")}, //nolint:gosec // G103: intentionally testing that a .rodata pointer does not crash key derivation.
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var reg idRegistry
+			salt := [32]byte{7}
+
+			kA1 := autoCacheKeyWithSalt(&reg, salt, tc.credA, []string{"api"})
+			kA2 := autoCacheKeyWithSalt(&reg, salt, tc.credA, []string{"api"})
+			kB := autoCacheKeyWithSalt(&reg, salt, tc.credB, []string{"api"})
+
+			if kA1 == "" || kA2 == "" || kB == "" {
+				t.Fatalf("expected non-empty keys, got (%q, %q, %q)", kA1, kA2, kB)
+			}
+			if kA1 == kA2 {
+				t.Fatalf("non-heap pointer credential reused key %q", kA1)
+			}
+			if kA1 == kB || kA2 == kB {
+				t.Fatalf("distinct non-heap pointer credentials collided: (%q, %q, %q)", kA1, kA2, kB)
+			}
+			if got := reg.ptrCount(); got != 0 {
+				t.Fatalf("ptrCount = %d, want 0 for non-heap/non-data pointers", got)
+			}
+		})
+	}
 }

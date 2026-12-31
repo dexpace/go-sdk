@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared across processes or restarts (such as disk or Redis caches). Panics if
   `cache` is nil, `identity` is empty, or `cred` is nil.
 
-### Fixed
+### Security
 
 - `auth.NewBearerTokenPolicyWithCache` and `dexpace.WithTokenCache` no longer
   share cached tokens between clients constructed with different credentials and

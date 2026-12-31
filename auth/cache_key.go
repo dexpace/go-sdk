@@ -92,8 +92,28 @@ type ptrCleanupArg struct {
 	wp  weak.Pointer[byte]
 }
 
-func cleanupPtrID(arg ptrCleanupArg) {
-	arg.reg.deletePtr(arg.wp)
+func cleanupPtrID(arg *ptrCleanupArg) {
+	if arg.reg != nil {
+		arg.reg.deletePtr(arg.wp)
+	}
+}
+
+// tryAttachCleanup converts rv's pointer to *byte and registers a cleanup
+// before weak.Make is ever called. runtime.AddCleanup cleanly panics on
+// pointers outside the Go heap and data segments (such as .rodata *abi.Type
+// from reflect.Type/reflect.Value, unsafe.StringData literals, syscall.Mmap,
+// cgo, or arena pointers), whereas weak.Make would fatally runtime.throw.
+func tryAttachCleanup(rv reflect.Value, box *ptrCleanupArg) (bptr *byte, cleanup runtime.Cleanup, ok bool) {
+	defer func() {
+		if recover() != nil {
+			bptr = nil
+			cleanup = runtime.Cleanup{}
+			ok = false
+		}
+	}()
+	bptr = (*byte)(rv.UnsafePointer())
+	cleanup = runtime.AddCleanup(bptr, cleanupPtrID, box)
+	return bptr, cleanup, true
 }
 
 func (r *idRegistry) nextUnique() uint64 {
@@ -130,33 +150,45 @@ func (r *idRegistry) typeID(t reflect.Type) uint64 {
 // immunity to ABA address reuse (each object lifetime has a distinct canonical
 // weak handle) and avoids keeping the target alive; runtime.AddCleanup deletes
 // the entry once the object is collected.
-func (r *idRegistry) ptrID(rv reflect.Value, keep any) uint64 {
+//
+// It reports ok=false for pointers outside the Go heap and data segments (such
+// as .rodata *abi.Type, unsafe.StringData literals, mmap, or cgo pointers),
+// allowing callers to fall back to a unique per-policy key without crashing.
+func (r *idRegistry) ptrID(rv reflect.Value, keep any) (uint64, bool) {
 	// rv is a non-nil Go typed pointer to a non-zero-sized element or a non-nil
 	// Go channel (heap-allocated hchan). Converting to *byte is valid because
-	// byte has size 1 and alignment 1. keep keeps the underlying object reachable
-	// until weak.Make and runtime.AddCleanup have completed.
-	bptr := (*byte)(rv.UnsafePointer())
+	// byte has size 1 and alignment 1. Probe with runtime.AddCleanup before
+	// calling weak.Make: AddCleanup panics recoverably on non-heap/non-data
+	// pointers, while weak.Make would fatally runtime.throw.
+	box := new(ptrCleanupArg)
+	bptr, cleanup, ok := tryAttachCleanup(rv, box)
+	if !ok {
+		runtime.KeepAlive(keep)
+		return 0, false
+	}
 	wp := weak.Make(bptr)
 
 	r.ptrMu.Lock()
-	if id, ok := r.ptrs[wp]; ok {
+	if id, exists := r.ptrs[wp]; exists {
 		r.ptrMu.Unlock()
+		cleanup.Stop()
 		runtime.KeepAlive(bptr)
 		runtime.KeepAlive(keep)
-		return id
+		return id, true
 	}
 	r.nextPtrID++
 	id := r.nextPtrID
 	if r.ptrs == nil {
 		r.ptrs = make(map[weak.Pointer[byte]]uint64)
 	}
+	box.reg = r
+	box.wp = wp
 	r.ptrs[wp] = id
 	r.ptrMu.Unlock()
 
-	runtime.AddCleanup(bptr, cleanupPtrID, ptrCleanupArg{reg: r, wp: wp})
 	runtime.KeepAlive(bptr)
 	runtime.KeepAlive(keep)
-	return id
+	return id, true
 }
 
 func (r *idRegistry) deletePtr(wp weak.Pointer[byte]) {
@@ -277,15 +309,27 @@ func (r *idRegistry) writeValue(h hash.Hash, rv reflect.Value, keep any) {
 			writeByte(h, tagZeroSizedPtr)
 			return
 		}
+		id, ok := r.ptrID(rv, keep)
+		if !ok {
+			writeByte(h, tagUnique)
+			writeUint64(h, r.nextUnique())
+			return
+		}
 		writeByte(h, tagPtr)
-		writeUint64(h, r.ptrID(rv, keep))
+		writeUint64(h, id)
 	case reflect.Chan:
 		if rv.IsNil() {
 			writeByte(h, tagNilChan)
 			return
 		}
+		id, ok := r.ptrID(rv, keep)
+		if !ok {
+			writeByte(h, tagUnique)
+			writeUint64(h, r.nextUnique())
+			return
+		}
 		writeByte(h, tagChan)
-		writeUint64(h, r.ptrID(rv, keep))
+		writeUint64(h, id)
 	case reflect.Interface:
 		if rv.IsNil() {
 			writeByte(h, tagNilInterface)
