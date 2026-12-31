@@ -828,40 +828,82 @@ func (c *emptyCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.Ac
 func TestWithEmptyBearerToken(t *testing.T) {
 	t.Parallel()
 
-	var sent atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		sent.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-	cred := &emptyCred{}
-	for _, tc := range []struct {
-		name string
-		cred auth.TokenCredential
+	tests := []struct {
+		name       string
+		newCred    func() (auth.TokenCredential, *emptyCred)
+		withErrors bool
 	}{
-		{"static", auth.StaticToken("")},
-		{"dynamic", cred},
-	} {
+		{
+			name: "static",
+			newCred: func() (auth.TokenCredential, *emptyCred) {
+				return auth.StaticToken(""), nil
+			},
+		},
+		{
+			name: "whitespace",
+			newCred: func() (auth.TokenCredential, *emptyCred) {
+				return auth.StaticToken(" \t\r\n "), nil
+			},
+		},
+		{
+			name: "dynamic",
+			newCred: func() (auth.TokenCredential, *emptyCred) {
+				c := &emptyCred{}
+				return c, c
+			},
+		},
+		{
+			name: "with_errors",
+			newCred: func() (auth.TokenCredential, *emptyCred) {
+				c := &emptyCred{}
+				return c, c
+			},
+			withErrors: true,
+		},
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := dexpace.New(dexpace.WithTransport(srv.Client()), dexpace.WithCredential(tc.cred),
-				dexpace.WithRetry(retry.Options{MaxRetries: 3, BaseDelay: 1, MaxDelay: 1}))
+
+			var sent atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sent.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+
+			cred, tracked := tc.newCred()
+			opts := []dexpace.Option{
+				dexpace.WithTransport(srv.Client()),
+				dexpace.WithCredential(cred),
+				dexpace.WithRetry(retry.Options{MaxRetries: 3, BaseDelay: 1, MaxDelay: 1}),
+			}
+			if tc.withErrors {
+				opts = append(opts, dexpace.WithErrors())
+			}
+
+			c := dexpace.New(opts...)
 			req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
 			resp, err := c.Do(req)
 			if resp != nil {
 				t.Cleanup(func() { _ = resp.Body.Close() })
 			}
 			if !errors.Is(err, auth.ErrEmptyToken) {
-				t.Errorf("Do error = %v, want empty-token error", err)
+				t.Fatalf("Do error = %v, want auth.ErrEmptyToken", err)
+			}
+			var te *httperr.TransportError
+			if gotTE := errors.As(err, &te); gotTE != tc.withErrors {
+				t.Fatalf("errors.As(*httperr.TransportError) = %v, want %v (err = %v)", gotTE, tc.withErrors, err)
+			}
+			if n := sent.Load(); n != 0 {
+				t.Errorf("server saw %d requests without a token", n)
+			}
+			if tracked != nil {
+				if n := tracked.calls.Load(); n != 1 {
+					t.Errorf("GetToken calls = %d, want 1 despite enabled retries", n)
+				}
 			}
 		})
 	}
-	t.Cleanup(func() {
-		if n := sent.Load(); n != 0 {
-			t.Errorf("server saw %d requests without a token", n)
-		}
-		if n := cred.calls.Load(); n != 1 {
-			t.Errorf("GetToken calls = %d, want 1 despite enabled retries", n)
-		}
-	})
 }

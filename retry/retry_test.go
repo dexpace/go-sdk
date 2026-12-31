@@ -6,6 +6,7 @@ package retry_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -271,5 +272,74 @@ func TestKeyedPostWithNonReplayableBodyIsNotRetried(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("transport calls = %d, want 1 (retry blocked by non-replayable body)", calls)
+	}
+}
+
+type retryableStubError struct {
+	msg       string
+	retryable bool
+}
+
+func (e retryableStubError) Error() string   { return e.msg }
+func (e retryableStubError) Retryable() bool { return e.retryable }
+
+func TestRetryableErrorInterface(t *testing.T) {
+	t.Parallel()
+
+	terminalErr := retryableStubError{msg: "terminal failure", retryable: false}
+	transientErr := retryableStubError{msg: "transient failure", retryable: true}
+
+	tests := []struct {
+		name      string
+		err       error
+		wantErr   error
+		wantCalls int
+	}{
+		{
+			name:      "non-retryable direct",
+			err:       terminalErr,
+			wantErr:   terminalErr,
+			wantCalls: 1,
+		},
+		{
+			name:      "non-retryable wrapped",
+			err:       fmt.Errorf("outer: %w", terminalErr),
+			wantErr:   terminalErr,
+			wantCalls: 1,
+		},
+		{
+			name:      "retryable direct",
+			err:       transientErr,
+			wantErr:   transientErr,
+			wantCalls: 3, // initial + 2 retries
+		},
+		{
+			name:      "retryable wrapped",
+			err:       fmt.Errorf("outer: %w", transientErr),
+			wantErr:   transientErr,
+			wantCalls: 3,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			transport := transporterFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return nil, tc.err
+			})
+
+			pl := pipeline.New(transport, retry.NewPolicy(fastOptions(2)))
+			req, _ := http.NewRequest(http.MethodGet, "https://example.test/", nil)
+			_, err := pl.Do(req)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("transport calls = %d, want %d", calls, tc.wantCalls)
+			}
+		})
 	}
 }

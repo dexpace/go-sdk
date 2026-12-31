@@ -159,42 +159,185 @@ func TestBearerRefetchesNearExpiryToken(t *testing.T) {
 	}
 }
 
+// recordingTokenCache wraps an InMemoryTokenCache and records Set calls so tests
+// stay decoupled from the internal cache-key format. When hasSeed is true, Get
+// returns seedToken on a miss to simulate an externally seeded cache entry.
+type recordingTokenCache struct {
+	inner *auth.InMemoryTokenCache
+
+	mu        sync.Mutex
+	sets      int
+	hasSeed   bool
+	seedToken auth.AccessToken
+}
+
+func newRecordingTokenCache() *recordingTokenCache {
+	return &recordingTokenCache{inner: auth.NewInMemoryTokenCache()}
+}
+
+func (c *recordingTokenCache) Get(key string) (auth.AccessToken, bool) {
+	if tok, ok := c.inner.Get(key); ok {
+		return tok, true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hasSeed {
+		return c.seedToken, true
+	}
+	return auth.AccessToken{}, false
+}
+
+func (c *recordingTokenCache) Set(key string, token auth.AccessToken) {
+	c.mu.Lock()
+	c.sets++
+	c.mu.Unlock()
+	c.inner.Set(key, token)
+}
+
+func (c *recordingTokenCache) setCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sets
+}
+
 func TestBearerRejectsEmptyTokenWithoutCachingIt(t *testing.T) {
 	t.Parallel()
 
-	cred := &countingCredential{}
-	cache := auth.NewInMemoryTokenCache()
-	var sent string
-	pl := pipeline.New(transporterFunc(func(req *http.Request) (*http.Response, error) {
-		sent = req.Header.Get(header.Authorization)
-		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
-	}), auth.NewBearerTokenPolicyWithCache(cred, cache, "scope"))
-
-	req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
-	resp, err := pl.Do(req)
-	if resp != nil {
-		t.Cleanup(func() { _ = resp.Body.Close() })
-	}
-	if !errors.Is(err, auth.ErrEmptyToken) {
-		t.Errorf("Do error = %v, want empty-token error", err)
-	}
-	if sent != "" {
-		t.Errorf("transport reached with %q", sent)
-	}
-	if _, ok := cache.Get("scope"); ok {
-		t.Error("an empty token was stored in the cache")
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "empty", token: ""},
+		{name: "spaces", token: "   "},
+		{name: "tab", token: "\t"},
+		{name: "crlf", token: "\r\n"},
 	}
 
-	cred.token = "recovered"
-	for range 2 {
-		req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
-		resp, err := pl.Do(req)
-		if err != nil {
-			t.Fatalf("Do after recovery: %v", err)
-		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cred := &countingCredential{token: tc.token, exp: time.Now().Add(time.Hour)}
+			cache := newRecordingTokenCache()
+			var transportCalls int
+			var sent string
+			pl := pipeline.New(transporterFunc(func(req *http.Request) (*http.Response, error) {
+				transportCalls++
+				sent = req.Header.Get(header.Authorization)
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			}), auth.NewBearerTokenPolicyWithCache(cred, cache, "scope"))
+
+			req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+			resp, err := pl.Do(req)
+			if resp != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if !errors.Is(err, auth.ErrEmptyToken) {
+				t.Fatalf("Do error = %v, want auth.ErrEmptyToken", err)
+			}
+			if transportCalls != 0 {
+				t.Errorf("transport calls = %d, want 0", transportCalls)
+			}
+			if cache.setCount() != 0 {
+				t.Errorf("cache Set calls = %d, want 0", cache.setCount())
+			}
+
+			cred.token = "recovered"
+			for range 2 {
+				req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+				resp, err := pl.Do(req)
+				if err != nil {
+					t.Fatalf("Do after recovery: %v", err)
+				}
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if sent != "Bearer recovered" {
+				t.Errorf("after recovery: Authorization = %q, want %q", sent, "Bearer recovered")
+			}
+			if transportCalls != 2 {
+				t.Errorf("after recovery: transport calls = %d, want 2", transportCalls)
+			}
+			if cred.calls != 2 {
+				t.Errorf("after recovery: GetToken calls = %d, want 2", cred.calls)
+			}
+			if cache.setCount() != 1 {
+				t.Errorf("after recovery: cache Set calls = %d, want 1", cache.setCount())
+			}
+		})
 	}
-	if sent != "Bearer recovered" || cred.calls != 2 {
-		t.Errorf("after recovery: Authorization = %q, GetToken calls = %d", sent, cred.calls)
+}
+
+func TestBearerRefetchesSeededEmptyOrBlankCachedToken(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		seeded string
+	}{
+		{name: "empty", seeded: ""},
+		{name: "spaces", seeded: "   "},
+		{name: "tab_crlf", seeded: "\t\r\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cred := &countingCredential{token: "", exp: time.Now().Add(time.Hour)}
+			cache := newRecordingTokenCache()
+			cache.hasSeed = true
+			cache.seedToken = auth.AccessToken{Token: tc.seeded, ExpiresOn: time.Now().Add(time.Hour)}
+
+			var transportCalls int
+			var sent string
+			pl := pipeline.New(transporterFunc(func(req *http.Request) (*http.Response, error) {
+				transportCalls++
+				sent = req.Header.Get(header.Authorization)
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			}), auth.NewBearerTokenPolicyWithCache(cred, cache, "scope"))
+
+			// Seeded blank cache entry must be treated as stale and trigger re-fetch;
+			// when credential also returns empty, return ErrEmptyToken without caching.
+			req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+			resp, err := pl.Do(req)
+			if resp != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if !errors.Is(err, auth.ErrEmptyToken) {
+				t.Fatalf("Do error = %v, want auth.ErrEmptyToken", err)
+			}
+			if cred.calls != 1 {
+				t.Errorf("GetToken calls = %d, want 1 (seeded blank token should trigger re-fetch)", cred.calls)
+			}
+			if transportCalls != 0 {
+				t.Errorf("transport calls = %d, want 0", transportCalls)
+			}
+			if cache.setCount() != 0 {
+				t.Errorf("cache Set calls = %d, want 0", cache.setCount())
+			}
+
+			// Once credential supplies a valid token, re-fetch succeeds and caches it.
+			cred.token = "valid"
+			for range 2 {
+				req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+				resp, err := pl.Do(req)
+				if err != nil {
+					t.Fatalf("Do after recovery: %v", err)
+				}
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if sent != "Bearer valid" {
+				t.Errorf("after recovery: Authorization = %q, want %q", sent, "Bearer valid")
+			}
+			if transportCalls != 2 {
+				t.Errorf("after recovery: transport calls = %d, want 2", transportCalls)
+			}
+			if cred.calls != 2 {
+				t.Errorf("after recovery: GetToken calls = %d, want 2", cred.calls)
+			}
+			if cache.setCount() != 1 {
+				t.Errorf("after recovery: cache Set calls = %d, want 1", cache.setCount())
+			}
+		})
 	}
 }

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `auth.ErrEmptyToken` sentinel error returned when a `TokenCredential` supplies
+  an empty or whitespace-only token.
+
+### Fixed
+
+- `auth.BearerTokenPolicy` now rejects empty or whitespace-only tokens
+  (including blank entries already in a `TokenCache`) with `auth.ErrEmptyToken`
+  without caching them or sending the request.
+- `retry.Policy` now treats errors implementing `Retryable() bool` returning
+  `false` (including `auth.ErrEmptyToken`) as terminal without retrying.
+
 ## [0.1.0] - 2026-06-16
 
 First release of the dexpace Go SDK: a transport-agnostic HTTP-client toolkit

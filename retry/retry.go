@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/dexpace/go-sdk/auth"
 	"github.com/dexpace/go-sdk/header"
 	"github.com/dexpace/go-sdk/pipeline"
 )
@@ -89,8 +88,9 @@ func defaultStatusCodes() []int {
 // On a transport error (the request never produced a response) the policy
 // retries only requests that are safe to repeat: methods that are idempotent by
 // definition (GET, HEAD, OPTIONS, TRACE, PUT, DELETE), or any request carrying an
-// idempotency key (see package idempotency). On a response, the policy retries
-// the configured status codes.
+// idempotency key (see package idempotency). Context errors and errors
+// implementing Retryable() bool with a false result are never retried. On a
+// response, the policy retries the configured status codes.
 type Policy struct {
 	opts Options
 }
@@ -169,18 +169,19 @@ func (p *Policy) retryableStatus(code int) bool {
 }
 
 // retryableErr reports whether a transport error is worth retrying. Context
-// cancellation, deadline expiry, and empty credentials are terminal and never retried.
+// cancellation, deadline expiry, and errors implementing Retryable() bool with
+// a false result are terminal and never retried.
 func retryableErr(err error) bool {
-	switch {
-	case err == nil:
+	if err == nil || isContextErr(err) {
 		return false
-	case isContextErr(err), errors.Is(err, auth.ErrEmptyToken):
-		return false
-	default:
-		// The request never produced a response, so a connection/timeout error is
-		// generally safe to retry for idempotent methods.
-		return true
 	}
+	var r interface{ Retryable() bool }
+	if errors.As(err, &r) && !r.Retryable() {
+		return false
+	}
+	// The request never produced a response, so a connection/timeout error is
+	// generally safe to retry for idempotent methods.
+	return true
 }
 
 func isContextErr(err error) bool {
