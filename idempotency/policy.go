@@ -48,6 +48,11 @@ type Options struct {
 	Methods []string
 
 	// Header is the header name to set. Empty selects "Idempotency-Key".
+	//
+	// When a redirect leaves the origin, package transport forwards only
+	// "Idempotency-Key" and "X-Idempotency-Key". A key under another name has to
+	// be put back with transport.WithRedirectPolicy, or in the CheckRedirect of an
+	// *http.Client passed in, or the target cannot tell a retry from a new request.
 	Header string
 
 	// NewKey generates a key. Nil selects a crypto/rand UUIDv4 generator.

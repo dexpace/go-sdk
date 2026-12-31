@@ -14,10 +14,10 @@ import (
 	"github.com/dexpace/go-sdk/redact"
 )
 
-// TransportError reports that a request never produced a response — for example
-// a DNS failure, a refused connection, a TLS error, or a network timeout. It
-// wraps the underlying net/http cause; Unwrap preserves errors.Is/As to that
-// cause (including *url.Error and net.Error).
+// TransportError reports that a request never produced a usable response — for
+// example a DNS failure, a refused connection or redirect, a TLS error, or a
+// network timeout. It wraps the underlying net/http cause; Unwrap preserves
+// errors.Is/As to that cause (including *url.Error and net.Error).
 //
 // It is returned only when the typed error model is enabled (dexpace.WithErrors).
 type TransportError struct {
