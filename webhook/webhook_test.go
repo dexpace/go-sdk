@@ -158,6 +158,30 @@ func TestNewVerifierPanicsOnEmptySecret(t *testing.T) {
 			_ = webhook.NewVerifier(tc.secret)
 		})
 	}
+
+	t.Run("nil with options", func(t *testing.T) {
+		t.Parallel()
+
+		optCalled := false
+		spy := func(*webhook.Verifier) {
+			optCalled = true
+		}
+
+		defer func() {
+			r := recover()
+			if optCalled {
+				t.Error("option was invoked despite empty secret")
+			}
+			if r == nil {
+				t.Fatal("expected panic for empty secret")
+			}
+			msg, ok := r.(string)
+			if !ok || !strings.Contains(msg, "non-empty secret") {
+				t.Fatalf("panic = %v, want message mentioning non-empty secret", r)
+			}
+		}()
+		_ = webhook.NewVerifier(nil, webhook.WithTolerance(time.Minute), spy)
+	})
 }
 
 func TestNewVerifierCopiesSecret(t *testing.T) {
@@ -249,6 +273,12 @@ func TestZeroVerifierRejectsSignatures(t *testing.T) {
 			name: "VerifyTimestamp with empty-slice-key signature",
 			call: func(v *webhook.Verifier) error {
 				return v.VerifyTimestamp(body, ts, ts, webhook.Sign([]byte{}, tsPayload))
+			},
+		},
+		{
+			name: "VerifyTimestamp with stale timestamp",
+			call: func(v *webhook.Verifier) error {
+				return v.VerifyTimestamp(body, ts, ts.Add(10*time.Minute), webhook.Sign(nil, tsPayload))
 			},
 		},
 	}

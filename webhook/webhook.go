@@ -71,7 +71,7 @@ func NewVerifier(secret []byte, opts ...Option) *Verifier {
 
 // Verify reports whether sigHex is a valid hex-encoded HMAC-SHA256 signature of
 // payload, compared in constant time. It returns nil on a match and
-// ErrSignatureMismatch otherwise, including when sigHex is not valid hex or v
+// [ErrSignatureMismatch] otherwise, including when sigHex is not valid hex or v
 // has no secret.
 func (v *Verifier) Verify(payload []byte, sigHex string) error {
 	if len(v.secret) == 0 {

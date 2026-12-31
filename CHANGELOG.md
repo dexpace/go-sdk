@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
 - `webhook.NewVerifier` now panics when `secret` is empty (`nil` or
   zero-length) and defensively copies `secret` so subsequent caller mutations
