@@ -24,13 +24,18 @@ const expiryWindow = 5 * time.Minute
 // leaking them.
 var ErrInsecureTransport = errors.New("auth: refusing to send credentials over an insecure (non-HTTPS) connection")
 
+// ErrEmptyToken is returned when a credential succeeds without providing a token.
+var ErrEmptyToken = errors.New("auth: credential returned an empty token")
+
 // BearerTokenPolicy attaches an "Authorization: Bearer <token>" header to every
 // request, fetching the token from a [TokenCredential] and storing it in a
 // [TokenCache]. The cached token is refreshed once it is within five minutes of
 // expiry.
 //
-// The policy requires HTTPS and returns [ErrInsecureTransport] otherwise. It
-// implements pipeline.Policy and is safe for concurrent use.
+// The policy requires HTTPS and returns [ErrInsecureTransport] otherwise. A
+// credential that supplies an empty token returns [ErrEmptyToken] without
+// updating the cache or sending the request. The policy implements
+// pipeline.Policy and is safe for concurrent use.
 type BearerTokenPolicy struct {
 	cred  TokenCredential
 	scope []string
@@ -87,6 +92,9 @@ func (p *BearerTokenPolicy) token(req *pipeline.Request) (string, error) {
 	tok, err := p.cred.GetToken(req.Raw().Context(), TokenRequestOptions{Scopes: p.scope})
 	if err != nil {
 		return "", fmt.Errorf("auth: acquire token: %w", err)
+	}
+	if tok.Token == "" {
+		return "", ErrEmptyToken
 	}
 	p.cache.Set(p.key, tok)
 	return tok.Token, nil

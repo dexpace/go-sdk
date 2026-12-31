@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -815,4 +816,52 @@ func TestWithConfigAppliesHTTPTimeout(t *testing.T) {
 		_ = resp.Body.Close()
 		t.Fatal("expected a timeout error from the 30ms DEXPACE_HTTP_TIMEOUT")
 	}
+}
+
+type emptyCred struct{ calls atomic.Int32 }
+
+func (c *emptyCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	c.calls.Add(1)
+	return auth.AccessToken{}, nil
+}
+
+func TestWithEmptyBearerToken(t *testing.T) {
+	t.Parallel()
+
+	var sent atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sent.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	cred := &emptyCred{}
+	for _, tc := range []struct {
+		name string
+		cred auth.TokenCredential
+	}{
+		{"static", auth.StaticToken("")},
+		{"dynamic", cred},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := dexpace.New(dexpace.WithTransport(srv.Client()), dexpace.WithCredential(tc.cred),
+				dexpace.WithRetry(retry.Options{MaxRetries: 3, BaseDelay: 1, MaxDelay: 1}))
+			req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+			resp, err := c.Do(req)
+			if resp != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if !errors.Is(err, auth.ErrEmptyToken) {
+				t.Errorf("Do error = %v, want empty-token error", err)
+			}
+		})
+	}
+	t.Cleanup(func() {
+		if n := sent.Load(); n != 0 {
+			t.Errorf("server saw %d requests without a token", n)
+		}
+		if n := cred.calls.Load(); n != 1 {
+			t.Errorf("GetToken calls = %d, want 1 despite enabled retries", n)
+		}
+	})
 }

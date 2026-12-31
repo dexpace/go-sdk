@@ -106,7 +106,8 @@ stripped and query values are redacted unless allowlisted with
 ### Authentication and configuration
 
 - `WithCredential(cred, scopes...)` — authenticates requests with bearer tokens
-  from a `TokenCredential` (HTTPS-only, cached).
+  from a `TokenCredential` (HTTPS-only, cached). Empty tokens return
+  `auth.ErrEmptyToken` without sending a request or retrying.
 - `WithTokenCache(cache)` — shares a bearer-token cache (an `auth.TokenCache`, in-memory
   by default) across clients so a cached token is reused.
 - `WithBasicAuth(username, password)` — authenticates requests with HTTP Basic auth (HTTPS-only).

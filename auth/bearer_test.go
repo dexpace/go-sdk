@@ -158,3 +158,43 @@ func TestBearerRefetchesNearExpiryToken(t *testing.T) {
 		t.Fatalf("GetToken calls = %d, want 2 (near-expiry token re-fetched each request)", cred.calls)
 	}
 }
+
+func TestBearerRejectsEmptyTokenWithoutCachingIt(t *testing.T) {
+	t.Parallel()
+
+	cred := &countingCredential{}
+	cache := auth.NewInMemoryTokenCache()
+	var sent string
+	pl := pipeline.New(transporterFunc(func(req *http.Request) (*http.Response, error) {
+		sent = req.Header.Get(header.Authorization)
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+	}), auth.NewBearerTokenPolicyWithCache(cred, cache, "scope"))
+
+	req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+	resp, err := pl.Do(req)
+	if resp != nil {
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+	if !errors.Is(err, auth.ErrEmptyToken) {
+		t.Errorf("Do error = %v, want empty-token error", err)
+	}
+	if sent != "" {
+		t.Errorf("transport reached with %q", sent)
+	}
+	if _, ok := cache.Get("scope"); ok {
+		t.Error("an empty token was stored in the cache")
+	}
+
+	cred.token = "recovered"
+	for range 2 {
+		req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+		resp, err := pl.Do(req)
+		if err != nil {
+			t.Fatalf("Do after recovery: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+	}
+	if sent != "Bearer recovered" || cred.calls != 2 {
+		t.Errorf("after recovery: Authorization = %q, GetToken calls = %d", sent, cred.calls)
+	}
+}

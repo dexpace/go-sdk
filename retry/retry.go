@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/dexpace/go-sdk/auth"
 	"github.com/dexpace/go-sdk/header"
 	"github.com/dexpace/go-sdk/pipeline"
 )
@@ -168,12 +169,12 @@ func (p *Policy) retryableStatus(code int) bool {
 }
 
 // retryableErr reports whether a transport error is worth retrying. Context
-// cancellation and deadline expiry are terminal and never retried.
+// cancellation, deadline expiry, and empty credentials are terminal and never retried.
 func retryableErr(err error) bool {
 	switch {
 	case err == nil:
 		return false
-	case isContextErr(err):
+	case isContextErr(err), errors.Is(err, auth.ErrEmptyToken):
 		return false
 	default:
 		// The request never produced a response, so a connection/timeout error is
