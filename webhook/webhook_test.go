@@ -132,6 +132,46 @@ func TestSignOutputFormat(t *testing.T) {
 	}
 }
 
+func TestVerifyMalformedSignature(t *testing.T) {
+	t.Parallel()
+
+	secret := []byte("s3cr3t")
+	payload := []byte("payload")
+	valid := webhook.Sign(secret, payload)
+
+	cases := []struct {
+		name string
+		sig  string
+	}{
+		{name: "empty", sig: ""},
+		{name: "truncated", sig: valid[:8]},
+		{name: "trailing byte", sig: valid + "00"},
+		{name: "trailing non-hex", sig: valid + "zz"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			v := webhook.NewVerifier(secret)
+			if err := v.Verify(payload, tc.sig); !errors.Is(err, webhook.ErrSignatureMismatch) {
+				t.Fatalf("Verify(%q) err = %v, want ErrSignatureMismatch", tc.sig, err)
+			}
+		})
+	}
+}
+
+func TestVerifyUppercaseHex(t *testing.T) {
+	t.Parallel()
+
+	secret := []byte("s3cr3t")
+	payload := []byte("payload")
+	sig := strings.ToUpper(webhook.Sign(secret, payload))
+
+	if err := webhook.NewVerifier(secret).Verify(payload, sig); err != nil {
+		t.Fatalf("Verify of an uppercase signature: %v", err)
+	}
+}
+
 func TestVerifyTimestampWindow(t *testing.T) {
 	t.Parallel()
 

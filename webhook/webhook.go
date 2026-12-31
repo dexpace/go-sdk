@@ -16,7 +16,8 @@ import (
 // defaultTolerance is the clock skew VerifyTimestamp allows unless overridden.
 const defaultTolerance = 5 * time.Minute
 
-// ErrSignatureMismatch is returned when a signature does not match the payload.
+// ErrSignatureMismatch is returned when a signature does not match the payload or
+// is not valid hex, and for every signature when the [Verifier] has no secret.
 var ErrSignatureMismatch = errors.New("webhook: signature mismatch")
 
 // ErrTimestampOutsideTolerance is returned when a timestamped payload is outside
@@ -24,6 +25,7 @@ var ErrSignatureMismatch = errors.New("webhook: signature mismatch")
 var ErrTimestampOutsideTolerance = errors.New("webhook: timestamp outside tolerance")
 
 // Sign returns the lowercase hex-encoded HMAC-SHA256 of payload keyed by secret.
+// It does not check secret: anyone can compute a signature made with an empty one.
 func Sign(secret, payload []byte) string {
 	return hex.EncodeToString(mac(secret, payload))
 }
