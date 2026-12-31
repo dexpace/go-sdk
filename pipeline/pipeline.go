@@ -6,6 +6,8 @@ package pipeline
 import (
 	"errors"
 	"net/http"
+
+	"github.com/dexpace/go-sdk/internal/redirect"
 )
 
 // Pipeline is an immutable, ordered chain of [Policy] values terminated by a
@@ -23,10 +25,19 @@ type Pipeline struct {
 // ones, so a retry policy placed before an auth policy re-authenticates on every
 // attempt, whereas the reverse order signs once and retries the signed request.
 //
+// When transport is an *http.Client, New uses a shallow copy of it that guards
+// redirects as package [github.com/dexpace/go-sdk/transport] describes. The
+// caller's client is never modified, and later changes to its fields have no
+// effect. Its CheckRedirect still runs, on the terms of
+// [github.com/dexpace/go-sdk/transport.WithRedirectPolicy].
+//
 // transport must be non-nil; passing nil is a programming error and panics.
 func New(transport Transporter, policies ...Policy) Pipeline {
 	if transport == nil {
 		panic("pipeline: New requires a non-nil Transporter")
+	}
+	if c, ok := transport.(*http.Client); ok && c != nil {
+		transport = redirect.WrapClient(c)
 	}
 	all := make([]Policy, 0, len(policies)+1)
 	all = append(all, policies...)

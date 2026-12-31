@@ -9,11 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- `webhook.NewVerifier` now panics when `secret` is empty (`nil` or
-  zero-length) and defensively copies `secret` so subsequent caller mutations
-  or zeroing of the slice do not affect verification. A zero-value
-  `webhook.Verifier` now returns `webhook.ErrSignatureMismatch` from both
-  `Verify` and `VerifyTimestamp` instead of verifying with an empty HMAC key.
+- `transport`, `pipeline`: redirects no longer carry credentials to another origin or to
+  plaintext. This applies to the default client and to any `*http.Client` passed to
+  `transport.WithClient`, `pipeline.New` or `dexpace.WithTransport`.
+  - Once a redirect chain leaves the origin of the first request (scheme, host name or
+    port, for the URL and for `Host`), `Host` is cleared and only headers that describe
+    the message, or say how the receiver has to treat it, are forwarded. The package
+    documentation of `transport` lists them. Credentials, cookies, `Referer`, trace
+    context and custom headers are dropped, also on a hop back to the first origin.
+  - A redirect from `https` to another scheme is refused with the new
+    `transport.ErrHTTPSDowngrade`.
+  - An API that redirects to a subdomain and expects a credential or a custom header there
+    needs a `transport.WithRedirectPolicy` (or `CheckRedirect`) that puts it back.
+  - Not covered: the body of a 307 or 308 redirect, a custom `pipeline.Transporter` that
+    wraps its own `*http.Client`, credentials added by an `http.RoundTripper`, and cookies
+    from an `http.Client.Jar`.
+- `webhook`: `NewVerifier` panics when `secret` is empty (`nil` or zero-length). Until now
+  a verifier built from an unset setting accepted signatures made with an empty key, which
+  anyone can compute.
+  - `NewVerifier` copies `secret`, so changing or clearing the slice afterwards has no
+    effect on verification.
+  - A zero-value `Verifier` returns `ErrSignatureMismatch` from `Verify` and
+    `VerifyTimestamp`.
+
+### Changed
+
+- `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
+  modified, and changes made to its fields afterwards have no effect.
+
+### Fixed
+
+- `retry`: a redirect refused by `http.Client.CheckRedirect` is no longer retried. A
+  redirect loop sends 10 requests instead of 40.
 
 ## [0.1.0] - 2026-06-16
 

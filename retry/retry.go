@@ -85,11 +85,12 @@ func defaultStatusCodes() []int {
 
 // Policy retries transient failures. It implements pipeline.Policy.
 //
-// On a transport error (the request never produced a response) the policy
-// retries only requests that are safe to repeat: methods that are idempotent by
-// definition (GET, HEAD, OPTIONS, TRACE, PUT, DELETE), or any request carrying an
-// idempotency key (see package idempotency). On a response, the policy retries
-// the configured status codes.
+// On a transport error the policy retries only requests that are safe to repeat:
+// methods that are idempotent by definition (GET, HEAD, OPTIONS, TRACE, PUT,
+// DELETE), or any request carrying an idempotency key (see package idempotency).
+// An error together with a 3xx response is final: net/http returns that pair when
+// http.Client.CheckRedirect refused the redirect, and would refuse it again. On a
+// response without error, the policy retries the configured status codes.
 type Policy struct {
 	opts Options
 }
@@ -136,9 +137,15 @@ func (p *Policy) shouldRetry(attempt int, req *pipeline.Request, resp *http.Resp
 		return false
 	}
 	if err != nil {
-		return retryableErr(err) && retrySafe(req)
+		return !refusedRedirect(resp) && retryableErr(err) && retrySafe(req)
 	}
 	return p.retryableStatus(resp.StatusCode)
+}
+
+// refusedRedirect reports whether resp, returned together with an error, is the
+// redirect that http.Client.CheckRedirect refused to follow.
+func refusedRedirect(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode >= 300 && resp.StatusCode < 400
 }
 
 // retrySafe reports whether a request may be re-sent after a transport error.
@@ -176,8 +183,8 @@ func retryableErr(err error) bool {
 	case isContextErr(err):
 		return false
 	default:
-		// The request never produced a response, so a connection/timeout error is
-		// generally safe to retry for idempotent methods.
+		// A connection or timeout error is generally safe to retry for idempotent
+		// methods.
 		return true
 	}
 }
