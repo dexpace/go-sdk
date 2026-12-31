@@ -28,6 +28,10 @@ const (
 // needs neither the salt nor the ID registry.
 const privateCacheKey = "private"
 
+// firstPageSize bounds the addresses that the Go runtime treats as invalid
+// pointers (minLegalPointer in runtime/malloc.go).
+const firstPageSize = 4096
+
 const (
 	credModeUnique byte = 0
 	credModeValue  byte = 1
@@ -149,16 +153,18 @@ func (r *idRegistry) typeID(t reflect.Type) uint64 {
 // the target alive; runtime.AddCleanup deletes the entry once the object is
 // collected.
 //
-// It reports ok=false for pointers outside the Go heap and data segments (such
-// as .rodata *abi.Type, unsafe.StringData literals, mmap, or cgo pointers),
-// allowing callers to fall back to a unique per-policy key without crashing.
+// It reports ok=false for pointers to memory that Go does not manage, for which
+// callers fall back to a unique per-policy key.
 func (r *idRegistry) ptrID(rv reflect.Value) (uint64, bool) {
+	// A pointer to an opaque C struct may hold any integer. The runtime aborts if
+	// it finds one from the never-mapped first page in an ordinary Go pointer.
+	if rv.Pointer() < firstPageSize {
+		return 0, false
+	}
 	// The *byte is an identity only and is never dereferenced, so any element
 	// type is fine, including zero-sized ones: the runtime gives &T{} one shared
-	// address, equal under ==, and tells interior zero-sized fields apart. Probe
-	// with runtime.AddCleanup before calling weak.Make: AddCleanup panics
-	// recoverably on non-heap/non-data pointers, while weak.Make would fatally
-	// runtime.throw.
+	// address, equal under ==, and tells interior zero-sized fields apart.
+	// weak.Make is safe only once tryAttachCleanup has succeeded.
 	box := &ptrCleanupArg{reg: r}
 	bptr, cleanup, ok := tryAttachCleanup(rv, box)
 	if !ok {
@@ -323,8 +329,8 @@ func (r *idRegistry) writeValue(h hash.Hash, rv reflect.Value) {
 			writeByte(h, tagNilUnsafePtr)
 			return
 		}
-		// Never pass an arbitrary unsafe.Pointer to weak.Make/AddCleanup:
-		// pointers outside the Go heap/data segments would crash the runtime.
+		// Nothing says what an unsafe.Pointer points to, or that it is a pointer
+		// at all, so do not hand it to the runtime.
 		writeByte(h, tagUnique)
 		writeUint64(h, r.nextUnique())
 	default:
