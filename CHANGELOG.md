@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `webhook.NewVerifier` now panics when `secret` is empty (`nil` or
+  zero-length) and defensively copies `secret` so subsequent caller mutations
+  or zeroing of the slice do not affect verification. A zero-value
+  `webhook.Verifier` now returns `webhook.ErrSignatureMismatch` from both
+  `Verify` and `VerifyTimestamp` instead of verifying with an empty HMAC key.
+
 ## [0.1.0] - 2026-06-16
 
 First release of the dexpace Go SDK: a transport-agnostic HTTP-client toolkit

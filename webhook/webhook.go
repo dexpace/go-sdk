@@ -4,6 +4,7 @@
 package webhook
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,7 +35,8 @@ func mac(secret, payload []byte) []byte {
 }
 
 // Verifier verifies HMAC-SHA256 webhook signatures. Build one with [NewVerifier];
-// it is safe for concurrent use.
+// it is safe for concurrent use. A zero-value Verifier has no secret and rejects
+// every signature with [ErrSignatureMismatch].
 type Verifier struct {
 	secret    []byte
 	tolerance time.Duration
@@ -53,9 +55,14 @@ func WithTolerance(d time.Duration) Option {
 	return func(v *Verifier) { v.tolerance = d }
 }
 
-// NewVerifier returns a Verifier keyed by secret.
+// NewVerifier returns a Verifier keyed by a copy of secret, so mutating secret
+// after construction does not affect verification. It panics if secret is
+// empty, which is a programming error.
 func NewVerifier(secret []byte, opts ...Option) *Verifier {
-	v := &Verifier{secret: secret, tolerance: defaultTolerance}
+	if len(secret) == 0 {
+		panic("webhook: NewVerifier requires a non-empty secret")
+	}
+	v := &Verifier{secret: bytes.Clone(secret), tolerance: defaultTolerance}
 	for _, opt := range opts {
 		opt(v)
 	}
@@ -64,16 +71,24 @@ func NewVerifier(secret []byte, opts ...Option) *Verifier {
 
 // Verify reports whether sigHex is a valid hex-encoded HMAC-SHA256 signature of
 // payload, compared in constant time. It returns nil on a match and
-// ErrSignatureMismatch otherwise, including when sigHex is not valid hex.
+// ErrSignatureMismatch otherwise, including when sigHex is not valid hex or v
+// has no secret.
 func (v *Verifier) Verify(payload []byte, sigHex string) error {
+	if len(v.secret) == 0 {
+		return ErrSignatureMismatch
+	}
 	return verifyMAC(mac(v.secret, payload), sigHex)
 }
 
 // VerifyTimestamp verifies the common scheme in which the signed payload is the
 // Unix timestamp, a ".", and the body. It first checks that timestamp is within
 // the configured tolerance of now (unless the tolerance is <= 0), then verifies
-// sigHex against "<unix>." + body.
+// sigHex against "<unix>." + body. A zero-value Verifier has no secret and
+// returns [ErrSignatureMismatch].
 func (v *Verifier) VerifyTimestamp(body []byte, timestamp, now time.Time, sigHex string) error {
+	if len(v.secret) == 0 {
+		return ErrSignatureMismatch
+	}
 	if v.tolerance > 0 {
 		diff := now.Sub(timestamp)
 		if diff < 0 {

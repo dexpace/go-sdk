@@ -130,3 +130,137 @@ func TestSignOutputFormat(t *testing.T) {
 		t.Fatalf("Sign output %q is not lowercase hex", sig)
 	}
 }
+
+func TestNewVerifierPanicsOnEmptySecret(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		secret []byte
+	}{
+		{name: "nil", secret: nil},
+		{name: "empty", secret: []byte{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatal("expected panic for empty secret")
+				}
+				msg, ok := r.(string)
+				if !ok || !strings.Contains(msg, "non-empty secret") {
+					t.Fatalf("panic = %v, want message mentioning non-empty secret", r)
+				}
+			}()
+			_ = webhook.NewVerifier(tc.secret)
+		})
+	}
+}
+
+func TestNewVerifierCopiesSecret(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{
+			name: "overwrite",
+			mutate: func(b []byte) {
+				copy(b, "forged")
+			},
+		},
+		{
+			name: "clear",
+			mutate: func(b []byte) {
+				clear(b)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			orig := []byte("s3cr3t")
+			secret := append([]byte(nil), orig...)
+			body := []byte(`{"event":"payment.succeeded"}`)
+			ts := time.Unix(1_700_000_000, 0)
+			tsPayload := []byte("1700000000." + string(body))
+
+			validSig := webhook.Sign(orig, body)
+			validTSSig := webhook.Sign(orig, tsPayload)
+
+			v := webhook.NewVerifier(secret)
+			tc.mutate(secret)
+
+			if err := v.Verify(body, validSig); err != nil {
+				t.Fatalf("Verify with original signature after caller mutation: %v", err)
+			}
+			if err := v.VerifyTimestamp(body, ts, ts, validTSSig); err != nil {
+				t.Fatalf("VerifyTimestamp with original signature after caller mutation: %v", err)
+			}
+
+			mutatedSig := webhook.Sign(secret, body)
+			if err := v.Verify(body, mutatedSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
+				t.Fatalf("Verify with mutated-secret signature err = %v, want ErrSignatureMismatch", err)
+			}
+			mutatedTSSig := webhook.Sign(secret, tsPayload)
+			if err := v.VerifyTimestamp(body, ts, ts, mutatedTSSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
+				t.Fatalf("VerifyTimestamp with mutated-secret signature err = %v, want ErrSignatureMismatch", err)
+			}
+		})
+	}
+}
+
+func TestZeroVerifierRejectsSignatures(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"event":"payment.succeeded"}`)
+	ts := time.Unix(1_700_000_000, 0)
+	tsPayload := []byte("1700000000." + string(body))
+
+	cases := []struct {
+		name string
+		call func(v *webhook.Verifier) error
+	}{
+		{
+			name: "Verify with nil-key signature",
+			call: func(v *webhook.Verifier) error {
+				return v.Verify(body, webhook.Sign(nil, body))
+			},
+		},
+		{
+			name: "Verify with empty-slice-key signature",
+			call: func(v *webhook.Verifier) error {
+				return v.Verify(body, webhook.Sign([]byte{}, body))
+			},
+		},
+		{
+			name: "VerifyTimestamp with nil-key signature",
+			call: func(v *webhook.Verifier) error {
+				return v.VerifyTimestamp(body, ts, ts, webhook.Sign(nil, tsPayload))
+			},
+		},
+		{
+			name: "VerifyTimestamp with empty-slice-key signature",
+			call: func(v *webhook.Verifier) error {
+				return v.VerifyTimestamp(body, ts, ts, webhook.Sign([]byte{}, tsPayload))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			v := &webhook.Verifier{}
+			if err := tc.call(v); !errors.Is(err, webhook.ErrSignatureMismatch) {
+				t.Fatalf("err = %v, want ErrSignatureMismatch", err)
+			}
+		})
+	}
+}
