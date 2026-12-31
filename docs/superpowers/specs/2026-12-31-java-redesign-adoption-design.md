@@ -312,14 +312,15 @@ entry belong to each pull request.
    6. Options that carry their constructor, `Client.With`, and the other additions.
    7. Logging and tracing.
    8. Conformance kit, timing tests, allocation limits, Go 1.27 in CI.
-3. **The breaks (v0.3.0), if wanted:** the new layout together with [#50](https://github.com/dexpace/go-sdk/issues/50), [#53](https://github.com/dexpace/go-sdk/issues/53) and
-   [#72](https://github.com/dexpace/go-sdk/issues/72), so that users move once.
+3. **The breaks (v0.3.0), if wanted:** the new layout ([#82](https://github.com/dexpace/go-sdk/issues/82), [#60](https://github.com/dexpace/go-sdk/issues/60)) together with
+   [#50](https://github.com/dexpace/go-sdk/issues/50), [#53](https://github.com/dexpace/go-sdk/issues/53) and [#72](https://github.com/dexpace/go-sdk/issues/72), so that users move once.
 
 ### Issues for the proposals
 
 | Proposal | Issue |
 |---|---|
-| New layout, positions for custom policies | [#59](https://github.com/dexpace/go-sdk/issues/59), [#60](https://github.com/dexpace/go-sdk/issues/60) |
+| Options that carry their constructor | [#59](https://github.com/dexpace/go-sdk/issues/59) |
+| New layout, positions for custom policies | [#82](https://github.com/dexpace/go-sdk/issues/82), [#60](https://github.com/dexpace/go-sdk/issues/60) |
 | `Client.With` | [#61](https://github.com/dexpace/go-sdk/issues/61) |
 | `WithMaxRetries`, `OnRetry`, `ShouldRetry`, `net/http`'s idempotency marker | [#62](https://github.com/dexpace/go-sdk/issues/62), [#63](https://github.com/dexpace/go-sdk/issues/63), [#64](https://github.com/dexpace/go-sdk/issues/64), [#65](https://github.com/dexpace/go-sdk/issues/65) |
 | Metrics interfaces, span attributes, cost of disabled logging | [#58](https://github.com/dexpace/go-sdk/issues/58), [#66](https://github.com/dexpace/go-sdk/issues/66), [#67](https://github.com/dexpace/go-sdk/issues/67) |
