@@ -24,12 +24,25 @@ const expiryWindow = 5 * time.Minute
 // leaking them.
 var ErrInsecureTransport = errors.New("auth: refusing to send credentials over an insecure (non-HTTPS) connection")
 
+// nonRetryableError is a sentinel error whose Retryable() bool method signals
+// to retry policies that repeating the request cannot succeed.
+type nonRetryableError string
+
+func (e nonRetryableError) Error() string   { return string(e) }
+func (e nonRetryableError) Retryable() bool { return false }
+
+// ErrEmptyToken is returned when a credential succeeds without providing a
+// non-blank token.
+var ErrEmptyToken error = nonRetryableError("auth: credential returned an empty token")
+
 // BearerTokenPolicy attaches an "Authorization: Bearer <token>" header to every
 // request, fetching the token from a [TokenCredential] and storing it in a
 // [TokenCache]. The cached token is refreshed once it is within five minutes of
 // expiry.
 //
-// The policy requires HTTPS and returns [ErrInsecureTransport] otherwise. It
+// The policy requires HTTPS and returns [ErrInsecureTransport] otherwise. If
+// the credential supplies an empty or blank token, the policy returns
+// [ErrEmptyToken] without updating the cache or sending the request. The policy
 // implements pipeline.Policy and is safe for concurrent use.
 type BearerTokenPolicy struct {
 	cred  TokenCredential
@@ -88,6 +101,9 @@ func (p *BearerTokenPolicy) token(req *pipeline.Request) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("auth: acquire token: %w", err)
 	}
+	if strings.TrimSpace(tok.Token) == "" {
+		return "", ErrEmptyToken
+	}
 	p.cache.Set(p.key, tok)
 	return tok.Token, nil
 }
@@ -95,7 +111,7 @@ func (p *BearerTokenPolicy) token(req *pipeline.Request) (string, error) {
 // fresh reports whether tok is present and not near expiry. A zero ExpiresOn means
 // the token never expires.
 func fresh(tok AccessToken) bool {
-	if tok.Token == "" {
+	if strings.TrimSpace(tok.Token) == "" {
 		return false
 	}
 	if tok.ExpiresOn.IsZero() {
