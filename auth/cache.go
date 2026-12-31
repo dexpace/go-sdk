@@ -4,7 +4,6 @@
 package auth
 
 import (
-	"maps"
 	"sync"
 	"time"
 )
@@ -14,9 +13,9 @@ import (
 const minCacheSweep = 64
 
 // TokenCache stores access tokens keyed by an opaque, printable hex key.
-// [BearerTokenPolicy] derives keys by hashing the scopes together with, for a
-// cache passed in by the caller, the credential's identity or the identity name
-// the caller gave. Raw credential values never appear in keys.
+// [BearerTokenPolicy] derives keys by hashing the scopes together with the
+// credential's identity, or with the identity name the caller gave. Raw
+// credential values never appear in keys.
 //
 // There is no delete: once a credential or process is gone, its entries may
 // never be read again. Implementations should evict a token once its ExpiresOn
@@ -29,9 +28,10 @@ type TokenCache interface {
 }
 
 // InMemoryTokenCache is a concurrency-safe in-memory [TokenCache]. It drops
-// expired tokens as it grows, so a long-lived cache shared by many short-lived
-// credentials stays proportional to the number of unexpired tokens. Tokens with
-// a zero ExpiresOn never expire and are kept as long as the cache is.
+// expired tokens as it grows, so however many credentials share it over time, it
+// stays within about twice the largest number of unexpired tokens it has held at
+// once. Tokens with a zero ExpiresOn never expire and are kept as long as the
+// cache is.
 type InMemoryTokenCache struct {
 	mu      sync.Mutex
 	tokens  map[string]AccessToken
@@ -64,12 +64,17 @@ func (c *InMemoryTokenCache) Set(key string, token AccessToken) {
 	c.tokens[key] = token
 }
 
-// sweep drops every token that has expired by now. Doubling the threshold from
+// sweep drops every token that has expired by now. It copies the survivors to a
+// new map because deleting does not shrink a Go map. Doubling the threshold from
 // the number of survivors keeps the cost of Set amortized constant. The caller
 // must hold c.mu.
 func (c *InMemoryTokenCache) sweep(now time.Time) {
-	maps.DeleteFunc(c.tokens, func(_ string, tok AccessToken) bool {
-		return !tok.ExpiresOn.IsZero() && !now.Before(tok.ExpiresOn)
-	})
+	live := make(map[string]AccessToken)
+	for key, tok := range c.tokens {
+		if tok.ExpiresOn.IsZero() || now.Before(tok.ExpiresOn) {
+			live[key] = tok
+		}
+	}
+	c.tokens = live
 	c.sweepAt = max(minCacheSweep, 2*len(c.tokens))
 }
