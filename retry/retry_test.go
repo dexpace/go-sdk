@@ -277,28 +277,48 @@ func TestKeyedPostWithNonReplayableBodyIsNotRetried(t *testing.T) {
 	}
 }
 
-func TestDoesNotRetryErrorWithResponse(t *testing.T) {
+// Only a 3xx marks the pair as a refused redirect. A policy inside retry may also
+// return a response with an error, for a mapped status or a body it could not read.
+func TestErrorWithResponseIsFinalOnlyForRedirect(t *testing.T) {
 	t.Parallel()
 
-	calls := 0
-	wantErr := errors.New("redirect refused")
-	tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		return statusResponse(req, http.StatusFound), wantErr
-	})
+	wantErr := errors.New("paired error")
+	cases := []struct {
+		name   string
+		method string
+		status int
+		want   int
+	}{
+		{"refused redirect", http.MethodGet, http.StatusFound, 1},
+		{"refused redirect with a configured status", http.MethodGet, http.StatusTemporaryRedirect, 1},
+		{"mapped status", http.MethodGet, http.StatusServiceUnavailable, 3},
+		{"mapped status, unkeyed POST", http.MethodPost, http.StatusServiceUnavailable, 1},
+		{"unreadable body", http.MethodGet, http.StatusOK, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	pl := pipeline.New(tr, retry.NewPolicy(fastOptions(3)))
-	req, _ := http.NewRequest(http.MethodGet, "https://example.test/", nil)
-	resp, err := pl.Do(req)
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("err = %v, want %v", err, wantErr)
-	}
-	if resp == nil || resp.StatusCode != http.StatusFound {
-		t.Fatalf("resp = %v, want 302 response paired with error", resp)
-	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	if calls != 1 {
-		t.Fatalf("transport calls = %d, want 1 (error with response must not be retried)", calls)
+			calls := 0
+			tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return statusResponse(req, tc.status), wantErr
+			})
+			req, _ := http.NewRequest(tc.method, "https://example.test/", nil)
+			opts := fastOptions(2)
+			opts.StatusCodes = []int{http.StatusTemporaryRedirect, http.StatusServiceUnavailable}
+			resp, err := pipeline.New(tr, retry.NewPolicy(opts)).Do(req)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("err = %v, want %v", err, wantErr)
+			}
+			if resp == nil || resp.StatusCode != tc.status {
+				t.Fatalf("resp = %v, want the %d response paired with the error", resp, tc.status)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			if calls != tc.want {
+				t.Fatalf("transport calls = %d, want %d", calls, tc.want)
+			}
+		})
 	}
 }
 
@@ -346,10 +366,9 @@ func TestDoesNotRetryRefusedHTTPSDowngrade(t *testing.T) {
 	tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
 	pl := pipeline.New(tr, retry.NewPolicy(fastOptions(3)))
 	req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
-	resp, err := pl.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("expected error refusing https -> http redirect")
+	_, err := pl.Do(req)
+	if !errors.Is(err, transport.ErrHTTPSDowngrade) {
+		t.Fatalf("err = %v, want ErrHTTPSDowngrade", err)
 	}
 	if got := apiHits.Load(); got != 1 {
 		t.Fatalf("api hits = %d, want 1 (refused https downgrade must not be retried)", got)

@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
   modified, and changes made to its fields afterwards have no effect.
 
+### Fixed
+
+- `retry`: a redirect refused by `http.Client.CheckRedirect` is no longer retried. A
+  redirect loop sends 10 requests instead of 40.
+
 ## [0.1.0] - 2026-06-16
 
 First release of the dexpace Go SDK: a transport-agnostic HTTP-client toolkit
