@@ -5,8 +5,10 @@ package auth
 
 import "sync"
 
-// TokenCache stores access tokens keyed by an opaque key (the SDK uses the
-// space-joined scope set). Implementations must be safe for concurrent use.
+// TokenCache stores access tokens keyed by an opaque, printable hex key.
+// [BearerTokenPolicy] derives keys by hashing the credential identity and
+// scopes (never storing raw credential values in keys). Implementations must be
+// safe for concurrent use.
 type TokenCache interface {
 	// Get returns the cached token for key and whether one was present.
 	Get(key string) (AccessToken, bool)

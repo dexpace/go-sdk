@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `auth.NewCachedBearerTokenPolicy(cache, identity, cred, scopes...)` for
+  bearer-token caching with an explicit, deterministic identity key that can be
+  shared across processes or restarts (such as disk or Redis caches). Panics if
+  `cache` is nil, `identity` is empty, or `cred` is nil.
+
+### Fixed
+
+- `auth.NewBearerTokenPolicyWithCache` and `dexpace.WithTokenCache` no longer
+  share cached tokens between clients constructed with different credentials and
+  the same scopes. Cache keys are now hex-encoded hashes combining length-prefixed
+  scopes with a per-process salted credential identity (never embedding raw
+  credential values in keys and never keeping dropped pointer credentials alive).
+  Non-comparable credentials receive a unique key per policy instead of panicking.
+  Because auto-derived keys are salted per process, an external or on-disk
+  `TokenCache` written via `WithTokenCache` or `NewBearerTokenPolicyWithCache`
+  is read only by the process that wrote it; use
+  `auth.NewCachedBearerTokenPolicy` with an explicit identity name when cached
+  tokens must outlive the process.
+
 ## [0.1.0] - 2026-06-16
 
 First release of the dexpace Go SDK: a transport-agnostic HTTP-client toolkit

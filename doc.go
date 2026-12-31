@@ -24,7 +24,9 @@
 // HTTP Digest Access Authentication (RFC 7616); all require HTTPS.
 //
 // WithTokenCache shares a bearer-token cache across clients (auth.TokenCache, with
-// an in-memory default).
+// an in-memory default), isolating entries by credential and process so clients
+// with distinct credentials never share tokens; use auth.NewCachedBearerTokenPolicy
+// with an explicit identity name when a cache outlives the process.
 //
 // WithConfig sources client defaults (User-Agent, retry settings, transport
 // timeout) from the environment via the config package, for any setting not set

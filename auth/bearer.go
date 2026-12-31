@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -43,19 +43,68 @@ type BearerTokenPolicy struct {
 // NewBearerTokenPolicy returns a policy that authenticates requests using cred
 // for the given scopes, caching the token in a private in-memory cache.
 func NewBearerTokenPolicy(cred TokenCredential, scopes ...string) *BearerTokenPolicy {
-	return NewBearerTokenPolicyWithCache(cred, NewInMemoryTokenCache(), scopes...)
+	return &BearerTokenPolicy{
+		cred:  cred,
+		scope: slices.Clone(scopes),
+		key:   privateCacheKey(scopes),
+		cache: NewInMemoryTokenCache(),
+	}
 }
 
 // NewBearerTokenPolicyWithCache is like [NewBearerTokenPolicy] but stores tokens
 // in cache, which may be shared across policies so multiple clients reuse a
-// cached token. Each policy serializes its own refresh; when the cached token is
-// stale, two policies sharing a cache may refresh independently (last write wins).
+// cached token.
+//
+// The cache key combines the scopes with an automatically derived identity of
+// cred salted per process, so policies sharing a cache reuse a token only when
+// constructed with the same credential in the same process and never mix tokens
+// across different credentials or across processes. Non-comparable credentials
+// (such as functions or structs containing slices or maps) are given a fresh
+// isolated key per policy. Raw credential values never appear in cache keys.
+//
+// Because auto-derived keys change on every process start, an external or
+// on-disk cache populated by this constructor is read only by the process that
+// wrote it. Use [NewCachedBearerTokenPolicy] with an explicit identity name when
+// cached tokens must be shared across processes or restarts.
+//
+// Each policy serializes its own refresh; when the cached token is stale, two
+// policies sharing a cache may refresh independently (last write wins).
 // Cross-policy single-flight is not performed.
 func NewBearerTokenPolicyWithCache(cred TokenCredential, cache TokenCache, scopes ...string) *BearerTokenPolicy {
 	return &BearerTokenPolicy{
 		cred:  cred,
-		scope: scopes,
-		key:   strings.Join(scopes, " "),
+		scope: slices.Clone(scopes),
+		key:   autoCacheKey(cred, scopes),
+		cache: cache,
+	}
+}
+
+// NewCachedBearerTokenPolicy returns a policy that stores tokens in cache under
+// a deterministic key derived from identity and scopes, allowing tokens to be
+// shared across processes or restarts when using an external or on-disk
+// [TokenCache].
+//
+// Callers must pass distinct identity values for distinct principals or tenants;
+// policies constructed with the same identity and scopes share cached tokens.
+// Named keys live in a separate domain from keys produced by
+// [NewBearerTokenPolicyWithCache] and cannot collide with them.
+//
+// NewCachedBearerTokenPolicy panics if cache is nil, identity is empty, or cred
+// is nil, which are programming errors.
+func NewCachedBearerTokenPolicy(cache TokenCache, identity string, cred TokenCredential, scopes ...string) *BearerTokenPolicy {
+	if cache == nil {
+		panic("auth: NewCachedBearerTokenPolicy requires a non-nil TokenCache")
+	}
+	if identity == "" {
+		panic("auth: NewCachedBearerTokenPolicy requires a non-empty identity")
+	}
+	if cred == nil {
+		panic("auth: NewCachedBearerTokenPolicy requires a non-nil TokenCredential")
+	}
+	return &BearerTokenPolicy{
+		cred:  cred,
+		scope: slices.Clone(scopes),
+		key:   namedCacheKey(identity, scopes),
 		cache: cache,
 	}
 }

@@ -794,6 +794,88 @@ func TestWithTokenCacheSharedAcrossClients(t *testing.T) {
 	}
 }
 
+type tenantCredential string
+
+func (t tenantCredential) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{Token: string(t)}, nil
+}
+
+func TestSharedCacheKeepsIdentitiesApart(t *testing.T) {
+	t.Parallel()
+
+	var got string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+	}))
+	t.Cleanup(srv.Close)
+
+	cache := auth.NewInMemoryTokenCache()
+	for _, name := range []tenantCredential{"tenant-a", "tenant-b"} {
+		client := dexpace.New(
+			dexpace.WithTransport(srv.Client()),
+			dexpace.WithCredential(name, "api"),
+			dexpace.WithTokenCache(cache),
+		)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if want := "Bearer " + string(name); got != want {
+			t.Errorf("%s's client sent %q, want %q", name, got, want)
+		}
+	}
+}
+
+type taggedCountingCred struct {
+	token string
+	calls int
+}
+
+func (c *taggedCountingCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	c.calls++
+	return auth.AccessToken{Token: c.token, ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func TestWithTokenCacheIsolatesDistinctPointerCredentials(t *testing.T) {
+	t.Parallel()
+
+	credA := &taggedCountingCred{token: "tok-a"}
+	credB := &taggedCountingCred{token: "tok-b"}
+	cache := auth.NewInMemoryTokenCache()
+
+	for _, tc := range []struct {
+		cred *taggedCountingCred
+		want string
+	}{
+		{credA, "Bearer tok-a"},
+		{credB, "Bearer tok-b"},
+		{credA, "Bearer tok-a"},
+		{credB, "Bearer tok-b"},
+	} {
+		var captured *http.Request
+		c := dexpace.New(
+			dexpace.WithTransport(captureTransport(&captured)),
+			dexpace.WithCredential(tc.cred, "api"),
+			dexpace.WithTokenCache(cache),
+		)
+		req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		_ = resp.Body.Close()
+		if got := captured.Header.Get("Authorization"); got != tc.want {
+			t.Fatalf("Authorization = %q, want %q", got, tc.want)
+		}
+	}
+
+	if credA.calls != 1 || credB.calls != 1 {
+		t.Fatalf("GetToken calls = (A:%d, B:%d), want (1, 1)", credA.calls, credB.calls)
+	}
+}
+
 func TestWithConfigAppliesHTTPTimeout(t *testing.T) {
 	t.Setenv("DEXPACE_HTTP_TIMEOUT", "30ms")
 

@@ -75,8 +75,16 @@ func WithCredential(cred auth.TokenCredential, scopes ...string) Option {
 }
 
 // WithTokenCache shares cache across the bearer-token policy installed by
-// WithCredential, so multiple clients can reuse cached tokens. A nil cache or no
-// credential means the default per-client in-memory cache is used.
+// WithCredential. Cache keys incorporate a per-process credential identity and
+// the scopes (via [auth.NewBearerTokenPolicyWithCache]), so clients with the
+// same credential in the same process reuse cached tokens while clients with
+// different credentials stay isolated. A nil cache or no credential means the
+// default per-client in-memory cache is used.
+//
+// Because auto-derived keys are salted per process, an external or on-disk
+// cache populated through WithTokenCache is read only by the process that wrote
+// it. To share cached tokens across processes or restarts, construct the policy
+// with [auth.NewCachedBearerTokenPolicy] using an explicit identity name.
 func WithTokenCache(cache auth.TokenCache) Option {
 	return func(c *config) { c.tokenCache = cache }
 }

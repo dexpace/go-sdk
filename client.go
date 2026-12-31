@@ -119,12 +119,13 @@ func New(opts ...Option) *Client {
 	}
 	switch {
 	case cfg.credential != nil:
-		cache := cfg.tokenCache
-		if cache == nil {
-			cache = auth.NewInMemoryTokenCache()
+		var policy *auth.BearerTokenPolicy
+		if cfg.tokenCache == nil {
+			policy = auth.NewBearerTokenPolicy(cfg.credential, cfg.scopes...)
+		} else {
+			policy = auth.NewBearerTokenPolicyWithCache(cfg.credential, cfg.tokenCache, cfg.scopes...)
 		}
-		placements = append(placements,
-			pipeline.At(pipeline.StageAuth, auth.NewBearerTokenPolicyWithCache(cfg.credential, cache, cfg.scopes...)))
+		placements = append(placements, pipeline.At(pipeline.StageAuth, policy))
 	case cfg.basicAuth != nil:
 		placements = append(placements,
 			pipeline.At(pipeline.StageAuth, auth.NewBasicAuthPolicy(*cfg.basicAuth)))
