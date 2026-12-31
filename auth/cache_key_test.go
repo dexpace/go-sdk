@@ -139,19 +139,20 @@ func TestNamedCacheKeyIsStable(t *testing.T) {
 	t.Parallel()
 
 	const want = "8ed466b88ba2efbedb44f98aa93e060b31ab27255c2f8a17e83d1cfc76221ffa"
-	if got := namedCacheKey("tenant-a", []string{"api", "read"}); got != want {
-		t.Fatalf("namedCacheKey = %q, want %q", got, want)
+	p := NewCachedBearerTokenPolicy(NewInMemoryTokenCache(), "tenant-a", StaticToken("t"), "api", "read")
+	if p.key != want {
+		t.Fatalf("key = %q, want %q", p.key, want)
 	}
 }
 
 func TestCacheKeysFrameIdentityAndScopes(t *testing.T) {
 	t.Parallel()
 
-	var reg idRegistry
+	cache := NewInMemoryTokenCache()
 	scopeSets := [][]string{nil, {""}, {"", ""}, {"a", "b"}, {"a b"}, {"ab"}, {"ab", "c"}, {"a", "bc"}}
 	auto := make(map[string][]string)
 	for _, scopes := range scopeSets {
-		k := autoCacheKeyWithSalt(&reg, [32]byte{1}, StaticToken("t"), scopes)
+		k := NewBearerTokenPolicyWithCache(StaticToken("t"), cache, scopes...).key
 		if prev, dup := auto[k]; dup {
 			t.Errorf("auto key: scopes %q and %q collided", prev, scopes)
 		}
@@ -193,10 +194,15 @@ func TestAutoCacheKeyFollowsEquality(t *testing.T) {
 		{"bool", wrap(true), wrap(false), false},
 		{"int equal", wrap(-1), wrap(-1), true},
 		{"int", wrap(1), wrap(-1), false},
+		{"int64 high bits", wrap(int64(1)), wrap(int64(1<<32 + 1)), false},
 		{"uint equal", wrap(uint8(1)), wrap(uint8(1)), true},
 		{"uint", wrap(uint8(1)), wrap(uint8(2)), false},
+		{"uint64 high bits", wrap(uint64(1)), wrap(uint64(1<<32 + 1)), false},
 		{"float equal", wrap(1.5), wrap(1.5), true},
 		{"float", wrap(1.5), wrap(2.5), false},
+		{"float negative", wrap(-1.5), wrap(-2.5), false},
+		{"float32", wrap(float32(1)), wrap(float32(2)), false},
+		{"float64 precision", wrap(0.1), wrap(float64(float32(0.1))), false},
 		{"float negative zero", wrap(0.0), wrap(negZero), true},
 		{"float NaN", wrap(math.NaN()), wrap(math.NaN()), false},
 		{"complex equal", wrap(complex(1, 2)), wrap(complex(1, 2)), true},
@@ -208,9 +214,17 @@ func TestAutoCacheKeyFollowsEquality(t *testing.T) {
 		{"array equal", wrap([2]int{1, 2}), wrap([2]int{1, 2}), true},
 		{"array first element", wrap([2]int{1, 2}), wrap([2]int{3, 2}), false},
 		{"array last element", wrap([2]int{1, 2}), wrap([2]int{1, 3}), false},
-		{"array element boundaries", wrap([2]string{"ab", "c"}), wrap([2]string{"a", "bc"}), false},
+		// These spell out the encoding between two elements (type ID 3, tagString,
+		// then a length), so only the first length tells them apart.
+		{
+			"array element boundaries",
+			wrap([2]string{"a\x00\x00\x00\x00\x00\x00\x00\x03\x06b", "c"}),
+			wrap([2]string{"a", "b\x00\x00\x00\x00\x00\x00\x00\x03\x06c"}),
+			false,
+		},
 		{"struct blank field ignored", wrap(blanked{n: 1}), wrap(blankSet), true},
 		{"struct", wrap(blanked{n: 1}), wrap(blanked{n: 2}), false},
+		{"struct embedded field", makeLocalCredA("x"), makeLocalCredA("y"), false},
 		{"types with the same underlying value", wrap(leftName("x")), wrap(rightName("x")), false},
 
 		{"pointer equal", wrap(&n1), wrap(&n1), true},

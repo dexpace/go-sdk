@@ -48,9 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `auth.TokenCache` keys are opaque digests instead of the space-joined scopes. Code that
-  seeds, reads or clears entries by scope no longer matches them.
-- `auth.InMemoryTokenCache` drops expired tokens as it grows, so a cache shared by many
-  short-lived credentials does not keep one entry for each of them.
+  seeds, reads or clears entries by scope no longer matches them. Entries that an earlier
+  version stored in an external cache are never read again and can be deleted.
+- `auth.InMemoryTokenCache` drops expired tokens as it grows, so it does not keep one entry
+  for every credential it has seen. Tokens without an expiry are still kept.
 - `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
   modified, and changes made to its fields afterwards have no effect.
 

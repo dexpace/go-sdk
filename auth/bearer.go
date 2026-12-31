@@ -62,10 +62,11 @@ func NewBearerTokenPolicy(cred TokenCredential, scopes ...string) *BearerTokenPo
 // appear in cache keys.
 //
 // Credentials are the same when they are equal under ==. Two pointers to equal
-// contents are different credentials. A credential that is nil, that cannot be
-// compared (a function, or a struct containing slices or maps), or that holds an
-// unsafe.Pointer or a pointer to memory not managed by Go is given a fresh key
-// per policy and never reuses a token. To benefit from a shared cache, construct
+// contents are different credentials, unless they point to a zero-sized type. A
+// credential that is nil, that cannot be compared (a function, or a struct
+// containing slices or maps), or that holds an unsafe.Pointer or a pointer to
+// memory not managed by Go is given a fresh key per policy, so its tokens are
+// never shared with another policy. To benefit from a shared cache, construct
 // one credential, typically a pointer, and pass it to every policy.
 //
 // Because auto-derived keys change on every process start, an external or
