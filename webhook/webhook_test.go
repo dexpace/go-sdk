@@ -5,6 +5,7 @@ package webhook_test
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -128,6 +129,56 @@ func TestSignOutputFormat(t *testing.T) {
 	}
 	if sig != strings.ToLower(sig) {
 		t.Fatalf("Sign output %q is not lowercase hex", sig)
+	}
+}
+
+func TestVerifyTimestampWindow(t *testing.T) {
+	t.Parallel()
+
+	secret := []byte("s3cr3t")
+	body := []byte("payload")
+	ts := time.Unix(1_700_000_000, 0)
+	hour := []webhook.Option{webhook.WithTolerance(time.Hour)}
+
+	cases := []struct {
+		name string
+		opts []webhook.Option
+		ts   time.Time
+		now  time.Time
+		want error
+	}{
+		{name: "default stale at limit", ts: ts, now: ts.Add(5 * time.Minute)},
+		{name: "default stale past limit", ts: ts, now: ts.Add(5*time.Minute + 1), want: webhook.ErrTimestampOutsideTolerance},
+		{name: "default future at limit", ts: ts, now: ts.Add(-5 * time.Minute)},
+		{name: "default future past limit", ts: ts, now: ts.Add(-5*time.Minute - 1), want: webhook.ErrTimestampOutsideTolerance},
+		{name: "custom at limit", opts: hour, ts: ts, now: ts.Add(time.Hour)},
+		{name: "custom past limit", opts: hour, ts: ts, now: ts.Add(time.Hour + 1), want: webhook.ErrTimestampOutsideTolerance},
+		{name: "negative tolerance skips window", opts: []webhook.Option{webhook.WithTolerance(-1)}, ts: ts, now: ts.Add(48 * time.Hour)},
+		// Both are more than the longest Duration (about 292 years) ahead of now.
+		{name: "milliseconds read as seconds", ts: time.Unix(1_700_000_000_000, 0), now: ts, want: webhook.ErrTimestampOutsideTolerance},
+		{name: "zero now", ts: ts, now: time.Time{}, want: webhook.ErrTimestampOutsideTolerance},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			v := webhook.NewVerifier(secret, tc.opts...)
+			sig := webhook.Sign(secret, fmt.Appendf(nil, "%d.%s", tc.ts.Unix(), body))
+			if err := v.VerifyTimestamp(body, tc.ts, tc.now, sig); !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyTimestampChecksWindowBeforeSignature(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Unix(1_700_000_000, 0)
+	v := webhook.NewVerifier([]byte("s3cr3t"))
+	err := v.VerifyTimestamp([]byte("payload"), ts, ts.Add(time.Hour), "00")
+	if !errors.Is(err, webhook.ErrTimestampOutsideTolerance) {
+		t.Fatalf("err = %v, want ErrTimestampOutsideTolerance", err)
 	}
 }
 

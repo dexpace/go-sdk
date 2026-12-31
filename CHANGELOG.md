@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     effect on verification.
   - A zero-value `Verifier` rejects every signature with `ErrSignatureMismatch`. It used
     to accept signatures made with an empty key.
+- `webhook`: `VerifyTimestamp` rejects a timestamp more than about 292 years ahead of `now`
+  with `ErrTimestampOutsideTolerance`. An overflow let it pass the check, so a receiver
+  that read a sender's Unix milliseconds as seconds had no replay protection.
+  - Such a receiver now rejects every webhook from that sender. Compare
+    `time.UnixMilli(ms)` with the current time instead, and pass the signed
+    `"<ms>.<body>"` to `Verify`.
 
 ### Changed
 

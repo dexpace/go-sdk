@@ -85,22 +85,23 @@ func (v *Verifier) Verify(payload []byte, sigHex string) error {
 }
 
 // VerifyTimestamp verifies the common scheme in which the signed payload is the
-// Unix timestamp, a ".", and the body. It first checks that timestamp is within
-// the configured tolerance of now (unless the tolerance is <= 0), then verifies
-// sigHex against "<unix>." + body. A zero-value Verifier has no secret and
-// returns [ErrSignatureMismatch].
+// Unix timestamp, a ".", and the body. If v has no secret it returns
+// [ErrSignatureMismatch]. Otherwise it first checks that timestamp is within the
+// configured tolerance of now (unless the tolerance is <= 0) and returns
+// [ErrTimestampOutsideTolerance] if it is not, whether or not sigHex is valid. It
+// then verifies sigHex against "<unix>." + body and returns ErrSignatureMismatch
+// if it does not match.
+//
+// The signed timestamp is in whole seconds. If a sender signs Unix milliseconds,
+// check the window in the caller and pass the signed payload to [Verifier.Verify].
 func (v *Verifier) VerifyTimestamp(body []byte, timestamp, now time.Time, sigHex string) error {
 	if len(v.secret) == 0 {
 		return ErrSignatureMismatch
 	}
-	if v.tolerance > 0 {
-		diff := now.Sub(timestamp)
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff > v.tolerance {
-			return ErrTimestampOutsideTolerance
-		}
+	// Sub saturates at the minimum Duration for a far-future timestamp. Abs handles
+	// that value; negating it would overflow and pass the check.
+	if v.tolerance > 0 && now.Sub(timestamp).Abs() > v.tolerance {
+		return ErrTimestampOutsideTolerance
 	}
 	h := hmac.New(sha256.New, v.secret)
 	h.Write([]byte(strconv.FormatInt(timestamp.Unix(), 10)))
