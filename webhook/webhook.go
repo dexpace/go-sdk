@@ -56,11 +56,15 @@ func WithTolerance(d time.Duration) Option {
 }
 
 // NewVerifier returns a Verifier keyed by a copy of secret, so mutating secret
-// after construction does not affect verification. It panics if secret is
-// empty, which is a programming error.
+// after construction does not affect verification. It panics if secret is empty or
+// holds only zero bytes, which is a programming error: check a secret that comes
+// from configuration before passing it.
 func NewVerifier(secret []byte, opts ...Option) *Verifier {
-	if len(secret) == 0 {
-		panic("webhook: NewVerifier requires a non-empty secret")
+	// HMAC-SHA256 pads a key to 64 bytes with zeros, so a buffer of up to 64 zero
+	// bytes that was never filled is the same key as an empty secret. A longer one is
+	// a different key, but just as easy to guess.
+	if len(bytes.Trim(secret, "\x00")) == 0 {
+		panic("webhook: NewVerifier requires a non-empty, non-zero secret")
 	}
 	v := &Verifier{secret: bytes.Clone(secret), tolerance: defaultTolerance}
 	for _, opt := range opts {

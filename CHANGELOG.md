@@ -24,13 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Not covered: the body of a 307 or 308 redirect, a custom `pipeline.Transporter` that
     wraps its own `*http.Client`, credentials added by an `http.RoundTripper`, and cookies
     from an `http.Client.Jar`.
-- `webhook`: `NewVerifier` panics when `secret` is empty (`nil` or zero-length). Until now
-  a verifier built from an unset setting accepted signatures made with an empty key, which
-  anyone can compute.
+- `webhook`: `NewVerifier` panics when `secret` is empty or holds only zero bytes, like a
+  buffer that was never filled. Until now a verifier built from an unset setting accepted
+  signatures made with an empty key, which anyone can compute.
   - `NewVerifier` copies `secret`, so changing or clearing the slice afterwards has no
     effect on verification.
-  - A zero-value `Verifier` returns `ErrSignatureMismatch` from `Verify` and
-    `VerifyTimestamp`.
+  - A zero-value `Verifier` rejects every signature with `ErrSignatureMismatch`. It used
+    to accept signatures made with an empty key.
 
 ### Changed
 

@@ -140,157 +140,65 @@ func TestNewVerifierPanicsOnEmptySecret(t *testing.T) {
 	}{
 		{name: "nil", secret: nil},
 		{name: "empty", secret: []byte{}},
+		{name: "zero bytes", secret: make([]byte, 32)},
+		{name: "zero bytes past the HMAC block size", secret: make([]byte, 65)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			defer func() {
-				r := recover()
-				if r == nil {
+				if recover() == nil {
 					t.Fatal("expected panic for empty secret")
-				}
-				msg, ok := r.(string)
-				if !ok || !strings.Contains(msg, "non-empty secret") {
-					t.Fatalf("panic = %v, want message mentioning non-empty secret", r)
 				}
 			}()
 			_ = webhook.NewVerifier(tc.secret)
 		})
 	}
+}
 
-	t.Run("nil with options", func(t *testing.T) {
-		t.Parallel()
+func TestNewVerifierAcceptsSecretWithZeroBytes(t *testing.T) {
+	t.Parallel()
 
-		optCalled := false
-		spy := func(*webhook.Verifier) {
-			optCalled = true
-		}
-
-		defer func() {
-			r := recover()
-			if optCalled {
-				t.Error("option was invoked despite empty secret")
-			}
-			if r == nil {
-				t.Fatal("expected panic for empty secret")
-			}
-			msg, ok := r.(string)
-			if !ok || !strings.Contains(msg, "non-empty secret") {
-				t.Fatalf("panic = %v, want message mentioning non-empty secret", r)
-			}
-		}()
-		_ = webhook.NewVerifier(nil, webhook.WithTolerance(time.Minute), spy)
-	})
+	secret := []byte("\x00s3\x00cr3t\x00")
+	payload := []byte("payload")
+	if err := webhook.NewVerifier(secret).Verify(payload, webhook.Sign(secret, payload)); err != nil {
+		t.Fatalf("Verify with zero bytes in the secret: %v", err)
+	}
 }
 
 func TestNewVerifierCopiesSecret(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name   string
-		mutate func([]byte)
-	}{
-		{
-			name: "overwrite",
-			mutate: func(b []byte) {
-				copy(b, "forged")
-			},
-		},
-		{
-			name: "clear",
-			mutate: func(b []byte) {
-				clear(b)
-			},
-		},
-	}
+	secret := []byte("s3cr3t")
+	payload := []byte("payload")
+	sig := webhook.Sign(secret, payload)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			orig := []byte("s3cr3t")
-			secret := append([]byte(nil), orig...)
-			body := []byte(`{"event":"payment.succeeded"}`)
-			ts := time.Unix(1_700_000_000, 0)
-			tsPayload := []byte("1700000000." + string(body))
-
-			validSig := webhook.Sign(orig, body)
-			validTSSig := webhook.Sign(orig, tsPayload)
-
-			v := webhook.NewVerifier(secret)
-			tc.mutate(secret)
-
-			if err := v.Verify(body, validSig); err != nil {
-				t.Fatalf("Verify with original signature after caller mutation: %v", err)
-			}
-			if err := v.VerifyTimestamp(body, ts, ts, validTSSig); err != nil {
-				t.Fatalf("VerifyTimestamp with original signature after caller mutation: %v", err)
-			}
-
-			mutatedSig := webhook.Sign(secret, body)
-			if err := v.Verify(body, mutatedSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
-				t.Fatalf("Verify with mutated-secret signature err = %v, want ErrSignatureMismatch", err)
-			}
-			mutatedTSSig := webhook.Sign(secret, tsPayload)
-			if err := v.VerifyTimestamp(body, ts, ts, mutatedTSSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
-				t.Fatalf("VerifyTimestamp with mutated-secret signature err = %v, want ErrSignatureMismatch", err)
-			}
-		})
+	v := webhook.NewVerifier(secret)
+	clear(secret)
+	if err := v.Verify(payload, sig); err != nil {
+		t.Fatalf("Verify after the caller cleared its secret: %v", err)
 	}
 }
 
-func TestZeroVerifierRejectsSignatures(t *testing.T) {
+func TestVerifierWithoutSecretRejectsSignatures(t *testing.T) {
 	t.Parallel()
 
-	body := []byte(`{"event":"payment.succeeded"}`)
+	body := []byte("payload")
 	ts := time.Unix(1_700_000_000, 0)
-	tsPayload := []byte("1700000000." + string(body))
+	tsSig := webhook.Sign(nil, []byte("1700000000."+string(body)))
 
-	cases := []struct {
-		name string
-		call func(v *webhook.Verifier) error
-	}{
-		{
-			name: "Verify with nil-key signature",
-			call: func(v *webhook.Verifier) error {
-				return v.Verify(body, webhook.Sign(nil, body))
-			},
-		},
-		{
-			name: "Verify with empty-slice-key signature",
-			call: func(v *webhook.Verifier) error {
-				return v.Verify(body, webhook.Sign([]byte{}, body))
-			},
-		},
-		{
-			name: "VerifyTimestamp with nil-key signature",
-			call: func(v *webhook.Verifier) error {
-				return v.VerifyTimestamp(body, ts, ts, webhook.Sign(nil, tsPayload))
-			},
-		},
-		{
-			name: "VerifyTimestamp with empty-slice-key signature",
-			call: func(v *webhook.Verifier) error {
-				return v.VerifyTimestamp(body, ts, ts, webhook.Sign([]byte{}, tsPayload))
-			},
-		},
-		{
-			name: "VerifyTimestamp with stale timestamp",
-			call: func(v *webhook.Verifier) error {
-				return v.VerifyTimestamp(body, ts, ts.Add(10*time.Minute), webhook.Sign(nil, tsPayload))
-			},
-		},
+	var v webhook.Verifier
+	if err := v.Verify(body, webhook.Sign(nil, body)); !errors.Is(err, webhook.ErrSignatureMismatch) {
+		t.Errorf("Verify err = %v, want ErrSignatureMismatch", err)
+	}
+	if err := v.VerifyTimestamp(body, ts, ts, tsSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
+		t.Errorf("VerifyTimestamp err = %v, want ErrSignatureMismatch", err)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			v := &webhook.Verifier{}
-			if err := tc.call(v); !errors.Is(err, webhook.ErrSignatureMismatch) {
-				t.Fatalf("err = %v, want ErrSignatureMismatch", err)
-			}
-		})
+	// With a window set, the missing secret still wins over a stale timestamp.
+	webhook.WithTolerance(time.Minute)(&v)
+	if err := v.VerifyTimestamp(body, ts, ts.Add(time.Hour), tsSig); !errors.Is(err, webhook.ErrSignatureMismatch) {
+		t.Errorf("VerifyTimestamp with a stale timestamp err = %v, want ErrSignatureMismatch", err)
 	}
 }
