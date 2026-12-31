@@ -109,8 +109,10 @@ stripped and query values are redacted unless allowlisted with
   from a `TokenCredential` (HTTPS-only, cached).
 - `WithTokenCache(cache)` — shares a bearer-token cache (an `auth.TokenCache`, in-memory
   by default) across clients with the same credential in the same process while isolating
-  distinct credentials. For caches shared across processes or restarts, use
-  `auth.NewCachedBearerTokenPolicy` with an explicit identity name.
+  distinct credentials. Credentials are the same when they are equal under `==`, so construct
+  one (typically a pointer) and pass it to every client. For caches shared across processes or
+  restarts, replace `WithCredential` and `WithTokenCache` with
+  `WithPolicyBefore(pipeline.StageAuth, auth.NewCachedBearerTokenPolicy(cache, identity, cred, scopes...))`.
 - `WithBasicAuth(username, password)` — authenticates requests with HTTP Basic auth (HTTPS-only).
 - `WithAPIKey(header, key)` — sets an API-key header on every request (HTTPS-only).
 - `WithDigestAuth(username, password)` — authenticates requests with HTTP Digest Access

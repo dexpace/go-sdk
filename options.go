@@ -87,10 +87,21 @@ func WithCredential(cred auth.TokenCredential, scopes ...string) Option {
 // different credentials stay isolated. A nil cache or no credential means the
 // default per-client in-memory cache is used.
 //
+// Credentials are the same when they are equal under ==: construct one credential,
+// typically a pointer, and pass it to every client. Clients that each construct
+// their own pointer, or that use a function or a struct containing slices or maps
+// as the credential, never reuse each other's tokens.
+//
 // Because auto-derived keys are salted per process, an external or on-disk
 // cache populated through WithTokenCache is read only by the process that wrote
-// it. To share cached tokens across processes or restarts, construct the policy
-// with [auth.NewCachedBearerTokenPolicy] using an explicit identity name.
+// it. To share cached tokens across processes or restarts, drop WithCredential and
+// WithTokenCache, construct the policy with [auth.NewCachedBearerTokenPolicy] and an
+// explicit identity name, and install it at the auth stage:
+//
+//	policy := auth.NewCachedBearerTokenPolicy(cache, "tenant-a", cred, "scope")
+//	client := dexpace.New(dexpace.WithPolicyBefore(pipeline.StageAuth, policy))
+//
+// Keeping WithCredential as well would overwrite the token this policy sets.
 func WithTokenCache(cache auth.TokenCache) Option {
 	return func(c *config) { c.tokenCache = cache }
 }
