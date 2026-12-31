@@ -46,7 +46,7 @@ standard library.
 | Package | Responsibility |
 |---|---|
 | [`pipeline`](./pipeline) | The `Policy` / `Transporter` contract and the `Pipeline` that runs an ordered policy chain over an `*http.Request`. `Request.Next` advances the chain; `Request.RewindBody` replays the body for retries. |
-| [`transport`](./transport) | The default `net/http`-backed `Transporter` that terminates a pipeline. |
+| [`transport`](./transport) | The default `net/http`-backed `Transporter` that terminates a pipeline, stripping non-message headers on cross-origin redirects and refusing HTTPS downgrades. |
 | [`retry`](./retry) | Retry policy — exponential backoff with full jitter, `Retry-After`, body rewind. |
 | [`idempotency`](./idempotency) | Idempotency-key policy (default-on for POST). |
 | [`auth`](./auth) | `TokenCredential` contract and `BearerTokenPolicy` (HTTPS-only, cached). |
@@ -117,6 +117,12 @@ stripped and query values are redacted unless allowlisted with
   `DEXPACE_USER_AGENT`, `DEXPACE_MAX_RETRIES` (0 or negative disables retries),
   `DEXPACE_RETRY_BASE_DELAY`, `DEXPACE_HTTP_TIMEOUT` (default transport only) — for
   settings not set explicitly; explicit options always win.
+
+Redirects followed by `transport.Transport` or an `*http.Client` passed directly
+to `WithTransport` / `pipeline.New` strip non-message headers (credentials,
+cookies, `Referer`, custom headers) once a chain leaves the initial origin and
+refuse `https` to non-`https` downgrades (see package [`transport`](./transport)
+for details and limitations such as 307/308 cross-origin bodies).
 
 ### Streaming
 

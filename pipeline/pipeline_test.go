@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dexpace/go-sdk/pipeline"
@@ -231,4 +233,116 @@ func TestErrorsPropagate(t *testing.T) {
 	if _, err := pl.Do(req); !errors.Is(err, wantErr) {
 		t.Fatalf("err = %v, want %v", err, wantErr)
 	}
+}
+
+func TestPipelineNewProtectsRawHTTPClientWithoutMutating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("strips credentials cross-origin and keeps caller client untouched", func(t *testing.T) {
+		t.Parallel()
+		var got http.Header
+		other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(other.Close)
+
+		api := httptest.NewTLSServer(http.RedirectHandler(other.URL+"/dest", http.StatusFound))
+		t.Cleanup(api.Close)
+
+		httpClient := api.Client()
+		addAuth := pipeline.PolicyFunc(func(req *pipeline.Request) (*http.Response, error) {
+			req.Raw().Header.Set("X-Api-Key", "secret")
+			req.Raw().Header.Set("Authorization", "Bearer secret")
+			return req.Next()
+		})
+
+		pl := pipeline.New(httpClient, addAuth)
+		if httpClient.CheckRedirect != nil {
+			t.Fatal("pipeline.New mutated caller's *http.Client.CheckRedirect")
+		}
+
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start?api_key=secret", nil)
+		req.Header.Set("Accept", "application/json")
+		resp, err := pl.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if v := got.Get("X-Api-Key"); v != "" {
+			t.Errorf("pipeline.New(*http.Client) forwarded X-Api-Key = %q", v)
+		}
+		if v := got.Get("Authorization"); v != "" {
+			t.Errorf("pipeline.New(*http.Client) forwarded Authorization = %q", v)
+		}
+		if v := got.Get("Referer"); v != "" {
+			t.Errorf("pipeline.New(*http.Client) forwarded Referer = %q", v)
+		}
+		if v := got.Get("Accept"); v != "application/json" {
+			t.Errorf("pipeline.New(*http.Client) Accept = %q, want \"application/json\"", v)
+		}
+	})
+
+	t.Run("refuses https to http downgrade on raw http.Client", func(t *testing.T) {
+		t.Parallel()
+		var plainHits atomic.Int32
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			plainHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(plain.Close)
+
+		api := httptest.NewTLSServer(http.RedirectHandler(plain.URL+"/plain", http.StatusFound))
+		t.Cleanup(api.Close)
+
+		pl := pipeline.New(api.Client())
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		resp, err := pl.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatal("expected error refusing https -> http redirect")
+		}
+		if plainHits.Load() != 0 {
+			t.Fatalf("plaintext server received %d requests, want 0", plainHits.Load())
+		}
+	})
+
+	t.Run("preserves caller CheckRedirect after stripping without mutating client", func(t *testing.T) {
+		t.Parallel()
+		var got http.Header
+		trusted := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(trusted.Close)
+
+		api := httptest.NewTLSServer(http.RedirectHandler(trusted.URL+"/dest", http.StatusFound))
+		t.Cleanup(api.Close)
+
+		var sawStripped bool
+		customCheck := func(req *http.Request, via []*http.Request) error {
+			sawStripped = req.Header.Get("X-Api-Key") == ""
+			req.Header.Set("X-Api-Key", via[0].Header.Get("X-Api-Key"))
+			return nil
+		}
+		httpClient := api.Client()
+		httpClient.CheckRedirect = customCheck
+
+		pl := pipeline.New(httpClient)
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		req.Header.Set("X-Api-Key", "secret")
+		resp, err := pl.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if !sawStripped {
+			t.Fatal("caller CheckRedirect ran before off-origin headers were stripped")
+		}
+		if v := got.Get("X-Api-Key"); v != "secret" {
+			t.Fatalf("restored X-Api-Key = %q, want \"secret\"", v)
+		}
+	})
 }

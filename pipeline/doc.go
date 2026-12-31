@@ -14,9 +14,20 @@
 // between attempts.
 //
 // The design intentionally leans on the standard library: requests and responses
-// are net/http types, and *http.Client satisfies [Transporter] through the thin
-// adapter in package transport. This package adds the composition seam, not a
-// replacement for net/http.
+// are net/http types, and *http.Client satisfies [Transporter] directly (or
+// through the thin adapter in package transport). This package adds the
+// composition seam, not a replacement for net/http.
+//
+// # Redirect handling
+//
+// When an *http.Client is passed directly to [New] or [NewStaged], the pipeline
+// wraps a shallow copy of it (leaving the caller's client untouched) so
+// cross-origin redirects strip non-message headers (credentials, cookies,
+// Referer, custom headers) and https-to-plaintext downgrades are refused. Note
+// that a 307/308 redirect to another https origin still delivers the request
+// body unless stopped in CheckRedirect, and two cases fall outside this
+// wrapper: (1) a custom [Transporter] that wraps its own *http.Client, and
+// (2) credentials added by an http.RoundTripper below http.Client.
 //
 // # Stage ordering
 //

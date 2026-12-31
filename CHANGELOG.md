@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `transport`, `pipeline`: Hardened redirect handling on the default `transport.New`
+  client, on a shallow copy of any `*http.Client` passed to `transport.WithClient`,
+  and on a shallow copy of any `*http.Client` passed directly to `pipeline.New` /
+  `dexpace.WithTransport` (never mutating the caller's `*http.Client`):
+  - Once a redirect chain leaves the initial request's origin (`scheme`,
+    ASCII-case-folded `hostname`, normalized default `port`), only
+    message-describing headers (`Accept`, `Accept-Encoding`, `Accept-Language`,
+    `Cache-Control`, `Content-Encoding`, `Content-Language`, `Content-Length`,
+    `Content-Type`, `Range`, `User-Agent`) are forwarded on that hop and all
+    subsequent hops — including hops back to the initial origin (`A -> B -> A`),
+    subdomains, and port changes — dropping credentials (`Authorization`,
+    `Proxy-Authorization`, `Cookie`, API-key headers), `Referer`, and other
+    custom headers.
+  - Redirects that downgrade from `https` to a non-`https` scheme (including
+    multi-hop chains) are refused with an error that omits the target URL.
+  - Caller-supplied `CheckRedirect` / `transport.WithRedirectPolicy` callbacks
+    run after off-origin header stripping (so they can explicitly restore a
+    header from `via[0].Header` for a trusted HTTPS target, or stop following
+    via `http.ErrUseLastResponse` / `transport.WithMaxRedirects(0)`) and before
+    HTTPS-downgrade refusal.
+  - Note: a 307/308 redirect to another `https` origin still delivers the
+    request body unless stopped with `transport.WithMaxRedirects(0)` or
+    `transport.WithRedirectPolicy`; custom `pipeline.Transporter` wrappers around
+    `*http.Client` and credentials injected by an `http.RoundTripper` below
+    `http.Client` remain outside this wrapper.
+
+### Fixed
+
+- `retry`: Stopped retrying errors returned alongside a non-nil `*http.Response`
+  (such as redirects refused by `http.Client.CheckRedirect`, including redirect
+  loops hitting the redirect cap and refused `https` downgrades).
+
 ## [0.1.0] - 2026-06-16
 
 First release of the dexpace Go SDK: a transport-agnostic HTTP-client toolkit

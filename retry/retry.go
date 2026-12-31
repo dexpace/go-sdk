@@ -85,11 +85,13 @@ func defaultStatusCodes() []int {
 
 // Policy retries transient failures. It implements pipeline.Policy.
 //
-// On a transport error (the request never produced a response) the policy
-// retries only requests that are safe to repeat: methods that are idempotent by
-// definition (GET, HEAD, OPTIONS, TRACE, PUT, DELETE), or any request carrying an
-// idempotency key (see package idempotency). On a response, the policy retries
-// the configured status codes.
+// On a transport error with no response, the policy retries only requests that
+// are safe to repeat: methods that are idempotent by definition (GET, HEAD,
+// OPTIONS, TRACE, PUT, DELETE), or any request carrying an idempotency key (see
+// package idempotency). An error returned together with a response (notably
+// when http.Client.CheckRedirect refuses a redirect) is treated as final and
+// never retried. On a response without error, the policy retries the configured
+// status codes.
 type Policy struct {
 	opts Options
 }
@@ -136,6 +138,9 @@ func (p *Policy) shouldRetry(attempt int, req *pipeline.Request, resp *http.Resp
 		return false
 	}
 	if err != nil {
+		if resp != nil {
+			return false
+		}
 		return retryableErr(err) && retrySafe(req)
 	}
 	return p.retryableStatus(resp.StatusCode)

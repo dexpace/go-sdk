@@ -8,13 +8,16 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dexpace/go-sdk/idempotency"
 	"github.com/dexpace/go-sdk/pipeline"
 	"github.com/dexpace/go-sdk/retry"
+	"github.com/dexpace/go-sdk/transport"
 )
 
 type transporterFunc func(*http.Request) (*http.Response, error)
@@ -271,5 +274,87 @@ func TestKeyedPostWithNonReplayableBodyIsNotRetried(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("transport calls = %d, want 1 (retry blocked by non-replayable body)", calls)
+	}
+}
+
+func TestDoesNotRetryErrorWithResponse(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	wantErr := errors.New("redirect refused")
+	tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return statusResponse(req, http.StatusFound), wantErr
+	})
+
+	pl := pipeline.New(tr, retry.NewPolicy(fastOptions(3)))
+	req, _ := http.NewRequest(http.MethodGet, "https://example.test/", nil)
+	resp, err := pl.Do(req)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+	if resp == nil || resp.StatusCode != http.StatusFound {
+		t.Fatalf("resp = %v, want 302 response paired with error", resp)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if calls != 1 {
+		t.Fatalf("transport calls = %d, want 1 (error with response must not be retried)", calls)
+	}
+}
+
+func TestDoesNotRetryRedirectLoop(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	pl := pipeline.New(srv.Client(), retry.NewPolicy(fastOptions(3)))
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/loop", nil)
+	resp, err := pl.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected redirect loop error")
+	}
+	if got := hits.Load(); got != 10 {
+		t.Fatalf("redirect loop hits = %d, want 10 (must not retry refused redirect cap)", got)
+	}
+}
+
+func TestDoesNotRetryRefusedHTTPSDowngrade(t *testing.T) {
+	t.Parallel()
+
+	var (
+		apiHits   atomic.Int32
+		plainHits atomic.Int32
+	)
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(plain.Close)
+
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		http.Redirect(w, r, plain.URL+"/plain", http.StatusFound)
+	}))
+	t.Cleanup(api.Close)
+
+	tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
+	pl := pipeline.New(tr, retry.NewPolicy(fastOptions(3)))
+	req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+	resp, err := pl.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected error refusing https -> http redirect")
+	}
+	if got := apiHits.Load(); got != 1 {
+		t.Fatalf("api hits = %d, want 1 (refused https downgrade must not be retried)", got)
+	}
+	if got := plainHits.Load(); got != 0 {
+		t.Fatalf("plaintext hits = %d, want 0", got)
 	}
 }
