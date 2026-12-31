@@ -113,6 +113,12 @@ func tryAttachCleanup(rv reflect.Value, box *ptrCleanupArg) (bptr *byte, cleanup
 			ok = false
 		}
 	}()
+	// A pointer to an opaque C struct may hold any integer. The runtime aborts if
+	// it finds one from the never-mapped first page in an ordinary Go pointer, and
+	// Pointer panics on one that looks like a Go heap address.
+	if rv.Pointer() < firstPageSize {
+		return nil, runtime.Cleanup{}, false
+	}
 	bptr = (*byte)(rv.UnsafePointer())
 	cleanup = runtime.AddCleanup(bptr, cleanupPtrID, box)
 	return bptr, cleanup, true
@@ -156,11 +162,6 @@ func (r *idRegistry) typeID(t reflect.Type) uint64 {
 // It reports ok=false for pointers to memory that Go does not manage, for which
 // callers fall back to a unique per-policy key.
 func (r *idRegistry) ptrID(rv reflect.Value) (uint64, bool) {
-	// A pointer to an opaque C struct may hold any integer. The runtime aborts if
-	// it finds one from the never-mapped first page in an ordinary Go pointer.
-	if rv.Pointer() < firstPageSize {
-		return 0, false
-	}
 	// The *byte is an identity only and is never dereferenced, so any element
 	// type is fine, including zero-sized ones: the runtime gives &T{} one shared
 	// address, equal under ==, and tells interior zero-sized fields apart.
