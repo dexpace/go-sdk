@@ -20,11 +20,11 @@ func opaqueHandle(v uintptr) TokenCredential {
 	return wrap(handle)
 }
 
-func TestOpaqueHandleLikeGoHeapAddressDoesNotPanic(t *testing.T) {
+func TestOpaqueHandleLikeGoAddressDoesNotPanic(t *testing.T) {
 	t.Parallel()
 
 	obj := new([64]byte)
-	cred := opaqueHandle(uintptr(unsafe.Pointer(obj))) //nolint:gosec // G103: any live heap address will do.
+	cred := opaqueHandle(uintptr(unsafe.Pointer(obj))) //nolint:gosec // G103: any live heap or stack address will do.
 	var reg idRegistry
 	k1 := autoCacheKeyWithSalt(&reg, [32]byte{1}, cred, nil)
 	k2 := autoCacheKeyWithSalt(&reg, [32]byte{1}, cred, nil)
