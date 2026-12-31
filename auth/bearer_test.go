@@ -446,6 +446,13 @@ func TestNewCachedBearerTokenPolicySharesByIdentity(t *testing.T) {
 	if gotB != "Bearer named-tok-b" {
 		t.Fatalf("tenant-b got %q, want Bearer named-tok-b", gotB)
 	}
+
+	// A token without an expiry outlives the credential it came from.
+	for _, tok := range []auth.StaticToken{"old", "rotated"} {
+		if got := doBearerRequest(t, auth.NewCachedBearerTokenPolicy(cache, "static", tok, "api")); got != "Bearer old" {
+			t.Errorf("credential %q: got %q, want the cached Bearer old", tok, got)
+		}
+	}
 }
 
 func TestBearerSharedCacheConcurrent(t *testing.T) {

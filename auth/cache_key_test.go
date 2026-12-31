@@ -175,6 +175,7 @@ func TestAutoCacheKeyFollowsEquality(t *testing.T) {
 	negZero := math.Copysign(0, -1)
 	n1, n2 := 1, 1
 	ch1, ch2 := make(chan int), make(chan int)
+	heapBytes := new([32]byte)
 	fields := &struct {
 		a zeroSized
 		_ int64
@@ -224,6 +225,8 @@ func TestAutoCacheKeyFollowsEquality(t *testing.T) {
 		},
 		{"struct blank field ignored", wrap(blanked{n: 1}), wrap(blankSet), true},
 		{"struct", wrap(blanked{n: 1}), wrap(blanked{n: 2}), false},
+		{"struct first field", wrap(struct{ ID, Secret string }{"a", "s"}), wrap(struct{ ID, Secret string }{"b", "s"}), false},
+		{"struct last field", wrap(struct{ ID, Secret string }{"a", "s"}), wrap(struct{ ID, Secret string }{"a", "t"}), false},
 		{"struct embedded field", makeLocalCredA("x"), makeLocalCredA("y"), false},
 		{"types with the same underlying value", wrap(leftName("x")), wrap(rightName("x")), false},
 
@@ -239,6 +242,7 @@ func TestAutoCacheKeyFollowsEquality(t *testing.T) {
 		{"pointer to zero-sized field equal", wrap(&fields.a), wrap(&fields.a), true},
 		// cgo represents a pointer to an opaque C struct this way.
 		{"pointer to distinct zero-sized fields", wrap(&fields.a), wrap(&fields.b), false},
+		{"pointer outside the heap and in it", wrap(unsafe.StringData("literal")), wrap(&heapBytes[0]), false}, //nolint:gosec // G103: a pointer to read-only data.
 		{"chan equal", wrap(ch1), wrap(ch1), true},
 		{"chan", wrap(ch1), wrap(ch2), false},
 		{"chan nil", wrap[chan int](nil), wrap[chan int](nil), true},

@@ -84,13 +84,13 @@ func WithCredential(cred auth.TokenCredential, scopes ...string) Option {
 // WithCredential. Cache keys incorporate a per-process credential identity and
 // the scopes (via [auth.NewBearerTokenPolicyWithCache]), so clients with the
 // same credential in the same process reuse cached tokens while clients with
-// different credentials stay isolated. A nil cache or no credential means the
-// default per-client in-memory cache is used.
+// different credentials stay isolated. A nil cache means the default per-client
+// in-memory cache is used; without WithCredential the option has no effect.
 //
 // Credentials are the same when they are equal under ==: construct one credential,
 // typically a pointer, and pass it to every client. Clients that each construct
 // their own pointer, or that use a function or a struct containing slices or maps
-// as the credential, never reuse each other's tokens.
+// as the credential, do not reuse each other's tokens.
 //
 // Because auto-derived keys are salted per process, an external or on-disk
 // cache populated through WithTokenCache is read only by the process that wrote

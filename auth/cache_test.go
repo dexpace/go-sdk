@@ -24,6 +24,10 @@ func TestInMemoryTokenCacheGetSet(t *testing.T) {
 	if !ok || got.Token != "t" {
 		t.Fatalf("Get = (%v, %v), want token t / true", got, ok)
 	}
+	c.Set("k", auth.AccessToken{Token: "refreshed"})
+	if got, _ := c.Get("k"); got.Token != "refreshed" {
+		t.Fatalf("Get after a second Set = %q, want refreshed", got.Token)
+	}
 }
 
 func TestInMemoryTokenCacheConcurrent(t *testing.T) {

@@ -30,8 +30,8 @@ type TokenCache interface {
 // InMemoryTokenCache is a concurrency-safe in-memory [TokenCache]. It drops
 // expired tokens as it grows, so however many credentials share it over time, it
 // stays within about twice the largest number of unexpired tokens it has held at
-// once. Tokens with a zero ExpiresOn never expire and are kept as long as the
-// cache is.
+// once, or a few dozen entries if that is more. Tokens with a zero ExpiresOn never
+// expire and are kept as long as the cache is.
 type InMemoryTokenCache struct {
 	mu      sync.Mutex
 	tokens  map[string]AccessToken
