@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/dexpace/go-sdk/pipeline"
+	"github.com/dexpace/go-sdk/transport"
 )
 
 // transporterFunc adapts a function to pipeline.Transporter.
@@ -298,10 +299,9 @@ func TestPipelineNewProtectsRawHTTPClientWithoutMutating(t *testing.T) {
 
 		pl := pipeline.New(api.Client())
 		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
-		resp, err := pl.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected error refusing https -> http redirect")
+		_, err := pl.Do(req)
+		if !errors.Is(err, transport.ErrHTTPSDowngrade) {
+			t.Fatalf("err = %v, want ErrHTTPSDowngrade", err)
 		}
 		if plainHits.Load() != 0 {
 			t.Fatalf("plaintext server received %d requests, want 0", plainHits.Load())

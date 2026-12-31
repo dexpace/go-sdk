@@ -1,43 +1,49 @@
 // Copyright (c) 2026 dexpace and Omar Aljarrah.
 // Licensed under the MIT License. See LICENSE in the repository root for details.
 
-// Package transport provides the default [pipeline.Transporter] for the SDK,
-// backed by the standard library's net/http client. It is the terminal stage of
-// a pipeline: it performs the actual network round-trip and applies no policy
-// logic of its own.
+// Package transport provides the default
+// [github.com/dexpace/go-sdk/pipeline.Transporter], backed by the standard
+// library's net/http client. It is the terminal stage of a pipeline: it performs
+// the actual network round-trip and, apart from guarding redirects, applies no
+// policy logic of its own.
 //
 // # Redirect handling
 //
-// Redirects are followed by net/http below the pipeline. Both the default
-// client and any *http.Client supplied via [WithClient] (on a shallow copy,
-// never mutating the caller's client) wrap CheckRedirect to protect
-// credentials:
+// net/http follows redirects below the pipeline. The default client, and a copy
+// of any client passed to [WithClient], guards them:
 //
-//   - Once a redirect chain leaves the initial request's origin — scheme,
-//     ASCII-case-folded hostname (subdomains and trailing dots are distinct
-//     origins), and normalized default port (80 for http, 443 for https),
-//     checked on both the request URL and the effective Host authority —
-//     req.Host is cleared and only message-describing headers (Accept,
-//     Accept-Encoding, Accept-Language, Cache-Control, Content-Encoding,
-//     Content-Language, Content-Type, Range, User-Agent) are forwarded on that
-//     hop and every subsequent hop, including a hop back to the initial origin.
-//     Credentials (Authorization, Proxy-Authorization, Cookie, API-key
-//     headers), Referer, and other custom headers are stripped.
-//   - Any redirect from https to a non-https scheme (including multi-hop chains
-//     that pass through https) is refused after any custom redirect policy runs,
-//     unless that policy stops following (for example with
-//     http.ErrUseLastResponse).
-//   - A 307 or 308 redirect to another https origin still delivers the request
-//     body; use [WithMaxRedirects](0) or [WithRedirectPolicy] to prevent
-//     cross-origin body delivery.
+//   - Once a chain leaves the origin of the first request, Request.Host is
+//     cleared and only two groups of headers are forwarded. Headers that describe
+//     the message: Accept, Accept-Encoding, Accept-Language, Cache-Control,
+//     Content-Encoding, Content-Language, Content-Type, Last-Event-ID, Range and
+//     User-Agent. And, unless the redirect turned the request into a GET, headers
+//     that say how the receiver has to treat it: Content-Digest,
+//     Content-Disposition, Content-MD5, Content-Range, Digest, Idempotency-Key,
+//     If-Match, If-Modified-Since, If-None-Match, If-Range, If-Unmodified-Since,
+//     Repr-Digest, X-HTTP-Method, X-HTTP-Method-Override, X-Idempotency-Key and
+//     X-Method-Override. Credentials, cookies, Referer, trace context and custom
+//     headers are dropped. A hop back to the first origin counts as foreign too.
+//   - A redirect from https to any other scheme is refused with
+//     [ErrHTTPSDowngrade], even when the first request used http.
 //
-// Three cases fall outside this wrapper: (1) a custom [pipeline.Transporter]
-// that wraps its own *http.Client, (2) credentials added by an
-// http.RoundTripper below http.Client, and (3) cookies managed by an
-// http.Client.Jar — when a caller configures a Jar, net/http attaches matching
-// jar cookies after CheckRedirect per RFC 6265 (only request-header Cookie
-// values are stripped by this wrapper, though clearing req.Host off-origin
-// prevents virtual-host cookie leakage on scheme-relative redirects).
+// An origin is the scheme, the host name and the port, compared for both the URL
+// and the effective Host. Host names are compared with ASCII case folding only:
+// a subdomain, a trailing dot, or the Unicode and Punycode spellings of one name
+// are different origins.
+//
+// [WithRedirectPolicy], or the CheckRedirect of a client passed in, can put a
+// header back for a trusted target.
+//
+// The guard does not cover:
+//
+//   - the body of a request, which a 307 or 308 still delivers to the other
+//     origin; [WithMaxRedirects](0) or [WithRedirectPolicy] prevents it;
+//   - a custom Transporter that wraps its own *http.Client;
+//   - a credential that an http.RoundTripper adds below the client;
+//   - cookies from an http.Client.Jar, which net/http adds after the guard has
+//     run. They follow the rules for cookies, not origins: a cookie of the first
+//     origin still reaches another port of its host and, if it has a Domain
+//     attribute, the subdomains.
 package transport
 
 import (
@@ -47,6 +53,12 @@ import (
 
 	"github.com/dexpace/go-sdk/internal/redirect"
 )
+
+// ErrHTTPSDowngrade is wrapped by the error of a request whose redirect was
+// refused because it leaves https for another scheme. Match it with errors.Is.
+// The *url.Error that net/http returns around it holds the refused Location
+// unredacted, so print it with care.
+var ErrHTTPSDowngrade = redirect.ErrHTTPSDowngrade
 
 // Transport is a pipeline.Transporter backed by an *http.Client.
 type Transport struct {
@@ -67,11 +79,10 @@ type config struct {
 // precedence over [WithTimeout], [WithRoundTripper], [WithMaxRedirects], and
 // [WithRedirectPolicy].
 //
-// [New] operates on a shallow copy of c so the caller's *http.Client is never
-// mutated, and wraps c.CheckRedirect with cross-origin header stripping and
-// HTTPS-downgrade refusal. Any existing c.CheckRedirect runs after off-origin
-// headers are stripped so it can restore a header from via[0].Header for a
-// trusted HTTPS target or return http.ErrUseLastResponse to stop following.
+// [New] uses a shallow copy of c, so c is never modified and later changes to its
+// fields have no effect. The copy guards redirects as described in the package
+// documentation; c.CheckRedirect still runs, on the terms of
+// [WithRedirectPolicy].
 func WithClient(c *http.Client) Option { return func(cfg *config) { cfg.client = c } }
 
 // WithTimeout sets the per-request timeout on the default client. Ignored when
@@ -86,15 +97,12 @@ func WithRoundTripper(rt http.RoundTripper) Option {
 	return func(cfg *config) { cfg.roundTripper = rt }
 }
 
-// WithMaxRedirects caps how many redirects the default client follows. A value
-// of 0 stops following redirects and returns the redirect response itself (this
-// also prevents 307/308 redirects from delivering the request body to another
-// HTTPS origin). Ignored when [WithClient] is supplied.
-//
-// Regardless of the cap, cross-origin redirects strip non-message headers
-// (including Authorization, Cookie, Referer, and API-key headers) and
-// redirects from https to a non-https scheme are refused whenever a redirect is
-// followed.
+// WithMaxRedirects caps how many redirects the default client follows. As in
+// net/http, n counts the requests of a chain including the first, so at most n-1
+// redirects are followed and the next one is an error. A value of 0 follows none
+// and returns the redirect response itself, without an error. Ignored when
+// [WithClient] is supplied; [WithRedirectPolicy] and this option replace each
+// other.
 func WithMaxRedirects(n int) Option {
 	return func(cfg *config) {
 		cfg.checkRedirect = func(_ *http.Request, via []*http.Request) error {
@@ -114,19 +122,23 @@ func WithMaxRedirects(n int) Option {
 // http.ErrUseLastResponse to stop and return the last response, or any other
 // error to fail the call. Ignored when [WithClient] is supplied.
 //
-// The callback runs after cross-origin header stripping, so it can inspect
-// req.URL and explicitly restore a header from via[0].Header for a trusted
-// HTTPS target, or refuse a cross-origin 307/308 redirect before the request
-// body is sent. Returning nil still cannot follow a downgrade from https to a
-// non-https scheme; return http.ErrUseLastResponse to stop without error.
+// fn replaces the default limit of 10 redirects, so it must check len(via)
+// itself: one that always returns nil follows a redirect loop without end.
+//
+// fn runs after headers were dropped and Request.Host was cleared for a hop to
+// another origin. It can put a header back from via[0].Header, or set
+// Request.Host, for a target it trusts. It can also point req.URL elsewhere, but
+// the headers are not checked again for that hop: on a hop that had stayed on
+// the origin they still include the credentials. It cannot allow a redirect from
+// https to another scheme; it can stop before it with http.ErrUseLastResponse, or
+// change the scheme of req.URL to https.
 func WithRedirectPolicy(fn func(req *http.Request, via []*http.Request) error) Option {
 	return func(cfg *config) { cfg.checkRedirect = fn }
 }
 
 // New builds a Transport. With no options it uses an *http.Client whose
 // RoundTripper is cloned from http.DefaultTransport with slightly larger
-// connection-pool limits suited to SDK workloads, and whose CheckRedirect
-// enforces origin-scoped header stripping and HTTPS-downgrade refusal.
+// connection-pool limits suited to SDK workloads.
 func New(opts ...Option) *Transport {
 	var cfg config
 	for _, opt := range opts {

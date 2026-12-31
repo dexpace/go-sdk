@@ -25,19 +25,11 @@ type Pipeline struct {
 // ones, so a retry policy placed before an auth policy re-authenticates on every
 // attempt, whereas the reverse order signs once and retries the signed request.
 //
-// When transport is an *http.Client, New wraps a shallow copy of it (leaving
-// the caller's client untouched) so redirects that leave the initial request's
-// origin (including effective Host shifts) clear req.Host and strip non-message
-// headers, and redirects from https to non-https are refused; any existing
-// CheckRedirect runs after clearing and stripping so it may restore a header or
-// Host for a trusted HTTPS target or return http.ErrUseLastResponse. Three
-// cases fall outside this wrapper: (1) a custom [Transporter] that wraps its
-// own *http.Client, (2) credentials added by an http.RoundTripper below
-// http.Client, and (3) cookies managed by an http.Client.Jar — when a caller
-// configures a Jar, net/http attaches matching jar cookies after CheckRedirect
-// per RFC 6265 (only request-header Cookie values are stripped, though clearing
-// req.Host off-origin prevents virtual-host cookie leakage on scheme-relative
-// redirects).
+// When transport is an *http.Client, New uses a shallow copy of it that guards
+// redirects as package [github.com/dexpace/go-sdk/transport] describes. The
+// caller's client is never modified, and later changes to its fields have no
+// effect. Its CheckRedirect still runs, on the terms of
+// [github.com/dexpace/go-sdk/transport.WithRedirectPolicy].
 //
 // transport must be non-nil; passing nil is a programming error and panics.
 func New(transport Transporter, policies ...Policy) Pipeline {

@@ -8,7 +8,9 @@
 package redirect
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -17,13 +19,13 @@ import (
 const defaultMaxRedirects = 10
 
 // ErrHTTPSDowngrade is returned when a redirect chain attempts to leave HTTPS
-// for a non-HTTPS scheme. Its message intentionally omits the target URL so
-// query secrets in a Location header cannot leak through the error string.
+// for a non-HTTPS scheme. Its message omits the target URL; the *url.Error that
+// net/http wraps around it does not, and carries the raw Location.
 var ErrHTTPSDowngrade = errors.New("redirect: refusing redirect from https to non-https")
 
 // WrapClient returns a shallow copy of c whose CheckRedirect is wrapped with
-// [WrapCheckRedirect]. The caller's *http.Client is never mutated. If c is nil,
-// WrapClient returns nil.
+// [WrapCheckRedirect]. The caller's *http.Client is never mutated, and later
+// changes to it do not reach the copy. If c is nil, WrapClient returns nil.
 func WrapClient(c *http.Client) *http.Client {
 	if c == nil {
 		return nil
@@ -40,19 +42,20 @@ func WrapClient(c *http.Client) *http.Client {
 //     ASCII-case-folded hostname, and normalized default port — checked on both
 //     URL and effective Host), that hop and every subsequent hop — including a
 //     hop back to the initial origin — is treated as foreign: req.Host is
-//     cleared and all headers except message-describing headers are removed
-//     from req.
+//     cleared and every header not on a fixed allowlist is removed from req. The
+//     allowlist is shorter when the redirect changed the method.
 //  2. If next is non-nil it runs next, so callers can stop following (e.g.
 //     http.ErrUseLastResponse) or explicitly restore a header from
-//     via[0].Header (or set req.Host) for a trusted HTTPS target. When next is
-//     nil, net/http's default 10-redirect cap is enforced.
+//     via[0].Header (or set req.Host) for a trusted HTTPS target. The origin is
+//     not compared again if next rewrites req.URL. When next is nil, net/http's
+//     default 10-redirect cap is enforced; otherwise next has to bound the chain.
 //  3. If any prior hop used https and req does not use https, the redirect is
 //     refused with [ErrHTTPSDowngrade].
 func WrapCheckRedirect(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) > 0 && req != nil && leftOrigin(req, via) {
 			req.Host = ""
-			stripOffOriginHeaders(req.Header)
+			stripOffOriginHeaders(req.Header, sameMethod(req, via[0]))
 		}
 
 		if next != nil {
@@ -60,7 +63,7 @@ func WrapCheckRedirect(next func(*http.Request, []*http.Request) error) func(*ht
 				return err
 			}
 		} else if len(via) >= defaultMaxRedirects {
-			return errors.New("stopped after 10 redirects")
+			return fmt.Errorf("stopped after %d redirects", defaultMaxRedirects)
 		}
 
 		if hasHTTPSHop(via) && (req == nil || req.URL == nil || !asciiEqualFold(req.URL.Scheme, "https")) {
@@ -178,18 +181,28 @@ func hasHTTPSHop(via []*http.Request) bool {
 	return false
 }
 
-func stripOffOriginHeaders(h http.Header) {
+// sameMethod reports whether a and b have the same method, an empty one being GET.
+func sameMethod(a, b *http.Request) bool {
+	return a != nil && b != nil &&
+		cmp.Or(a.Method, http.MethodGet) == cmp.Or(b.Method, http.MethodGet)
+}
+
+// stripOffOriginHeaders removes from h every header that may not be forwarded to
+// another origin. sameMethod says whether the redirect kept the method.
+func stripOffOriginHeaders(h http.Header, sameMethod bool) {
 	for k := range h {
-		if !isAllowedOffOriginHeader(k) {
-			delete(h, k)
+		if describesMessage(k) || sameMethod && qualifiesRequest(k) {
+			continue
 		}
+		delete(h, k)
 	}
 }
 
-// isAllowedOffOriginHeader reports whether k is a message-describing header
-// safe to forward across origins. Credentials, cookies, Referer, tracing,
-// idempotency keys, Content-Length, and custom headers are all excluded.
-func isAllowedOffOriginHeader(k string) bool {
+// describesMessage reports whether k says what the message is or which answer is
+// wanted. Everything not listed here or in [qualifiesRequest] is dropped, so a
+// credential needs no entry to be safe: cookies, Referer, trace context,
+// Content-Length and custom headers included.
+func describesMessage(k string) bool {
 	switch http.CanonicalHeaderKey(k) {
 	case "Accept",
 		"Accept-Encoding",
@@ -198,8 +211,43 @@ func isAllowedOffOriginHeader(k string) bool {
 		"Content-Encoding",
 		"Content-Language",
 		"Content-Type",
+		"Last-Event-Id",
 		"Range",
 		"User-Agent":
+		return true
+	default:
+		return false
+	}
+}
+
+// qualifiesRequest reports whether k says how the receiver has to treat this
+// method and body. When they are forwarded, k must be too, or the receiver does
+// something else and reports success: without its precondition a guarded write
+// overwrites, without If-Range a resumed download splices two versions, without
+// Content-Range a part replaces the whole, without its key a retried POST is
+// applied twice, and without an override a DELETE is run as a POST.
+//
+// When the redirect turned the request into a GET, k no longer applies: a
+// precondition of the write would fail the GET, and a digest would tell something
+// about a body that is not sent.
+func qualifiesRequest(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "Content-Digest",
+		"Content-Disposition",
+		"Content-Md5",
+		"Content-Range",
+		"Digest",
+		"Idempotency-Key",
+		"If-Match",
+		"If-Modified-Since",
+		"If-None-Match",
+		"If-Range",
+		"If-Unmodified-Since",
+		"Repr-Digest",
+		"X-Http-Method",
+		"X-Http-Method-Override",
+		"X-Idempotency-Key",
+		"X-Method-Override":
 		return true
 	default:
 		return false

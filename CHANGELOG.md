@@ -9,43 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- `transport`, `pipeline`: Hardened redirect handling on the default `transport.New`
-  client, on a shallow copy of any `*http.Client` passed to `transport.WithClient`,
-  and on a shallow copy of any `*http.Client` passed directly to `pipeline.New` /
-  `dexpace.WithTransport` (never mutating the caller's `*http.Client`):
-  - Once a redirect chain leaves the initial request's origin (`scheme`,
-    ASCII-case-folded `hostname`, normalized default `port`, checked on both
-    `req.URL` and effective `req.Host`), `req.Host` is cleared and only
-    message-describing headers (`Accept`, `Accept-Encoding`, `Accept-Language`,
-    `Cache-Control`, `Content-Encoding`, `Content-Language`, `Content-Type`,
-    `Range`, `User-Agent`) are forwarded on that hop and all subsequent hops —
-    including hops back to the initial origin (`A -> B -> A`), subdomains, port
-    changes, and virtual-host shifts — dropping credentials (`Authorization`,
-    `Proxy-Authorization`, `Cookie`, API-key headers), `Referer`, and other
-    custom headers.
-  - Redirects that downgrade from `https` to a non-`https` scheme (including
-    multi-hop chains) are refused; the wrapped downgrade error (and
-    `*httperr.TransportError` under `dexpace.WithErrors`) omits the target URL.
-  - Caller-supplied `CheckRedirect` / `transport.WithRedirectPolicy` callbacks
-    run after `req.Host` clearing and off-origin header stripping (so they can
-    explicitly restore a header from `via[0].Header` or set `req.Host` for a
-    trusted HTTPS target, or stop following via `http.ErrUseLastResponse` /
-    `transport.WithMaxRedirects(0)`) and before HTTPS-downgrade refusal.
-  - Note: a 307/308 redirect to another `https` origin still delivers the
-    request body unless stopped with `transport.WithMaxRedirects(0)` or
-    `transport.WithRedirectPolicy`; custom `pipeline.Transporter` wrappers around
-    `*http.Client`, credentials injected by an `http.RoundTripper` below
-    `http.Client`, and cookies managed by an `http.Client.Jar` (attached by
-    `net/http` after `CheckRedirect` per RFC 6265; only request-header `Cookie`
-    values are stripped, though clearing `req.Host` off-origin prevents
-    virtual-host cookie leakage on scheme-relative redirects) remain outside
-    this wrapper.
+- `transport`, `pipeline`: redirects no longer carry credentials to another origin or to
+  plaintext. This applies to the default client and to any `*http.Client` passed to
+  `transport.WithClient`, `pipeline.New` or `dexpace.WithTransport`.
+  - Once a redirect chain leaves the origin of the first request (scheme, host name or
+    port, for the URL and for `Host`), `Host` is cleared and only headers that describe
+    the message, or say how the receiver has to treat it, are forwarded. The package
+    documentation of `transport` lists them. Credentials, cookies, `Referer`, trace
+    context and custom headers are dropped, also on a hop back to the first origin.
+  - A redirect from `https` to another scheme is refused with the new
+    `transport.ErrHTTPSDowngrade`.
+  - An API that redirects to a subdomain and expects a credential or a custom header there
+    needs a `transport.WithRedirectPolicy` (or `CheckRedirect`) that puts it back.
+  - Not covered: the body of a 307 or 308 redirect, a custom `pipeline.Transporter` that
+    wraps its own `*http.Client`, credentials added by an `http.RoundTripper`, and cookies
+    from an `http.Client.Jar`.
 
-### Fixed
+### Changed
 
-- `retry`: Stopped retrying errors returned alongside a non-nil `*http.Response`
-  (such as redirects refused by `http.Client.CheckRedirect`, including redirect
-  loops hitting the redirect cap and refused `https` downgrades).
+- `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
+  modified, and changes made to its fields afterwards have no effect.
 
 ## [0.1.0] - 2026-06-16
 

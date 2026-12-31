@@ -5,8 +5,10 @@ package redirect
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -210,39 +212,11 @@ func makeReq(t *testing.T, rawURL string, hdr http.Header) *http.Request {
 	return req
 }
 
-func fullTestHeaders() http.Header {
-	h := http.Header{
-		"Accept":              {"application/json"},
-		"Accept-Encoding":     {"gzip"},
-		"Accept-Language":     {"en-US"},
-		"Cache-Control":       {"no-cache"},
-		"Content-Encoding":    {"gzip"},
-		"Content-Language":    {"en"},
-		"Content-Length":      {"42"},
-		"Content-Type":        {"application/json"},
-		"Range":               {"bytes=0-99"},
-		"User-Agent":          {"dexpace-go-sdk/test"},
-		"Authorization":       {"Bearer secret"},
-		"Proxy-Authorization": {"Basic secret"},
-		"Cookie":              {"sid=secret"},
-		"Referer":             {"https://api.example.com/?api_key=secret"},
-		"X-Api-Key":           {"secret"},
-		"Idempotency-Key":     {"idem-123"},
-		"Traceparent":         {"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
-		"Date":                {"Wed, 21 Oct 2015 07:28:00 GMT"},
-		"X-Custom-Header":     {"private"},
-	}
-	// Include non-canonical keys directly in the map to verify canonicalization.
-	raw := map[string][]string(h)
-	raw["x-lower-secret"] = []string{"leaked"}
-	raw["accept"] = []string{"text/plain"}
-	return h
-}
-
-func TestWrapCheckRedirectHeaderFiltering(t *testing.T) {
-	t.Parallel()
-
-	allowed := []string{
+// The headers a redirect to another origin always keeps, keeps while the method
+// stays the same, and never keeps. All are canonical except for "accept" and
+// "x-lower-secret", which verify that keys are canonicalized.
+var (
+	describingHeaders = []string{
 		"Accept",
 		"Accept-Encoding",
 		"Accept-Language",
@@ -250,85 +224,144 @@ func TestWrapCheckRedirectHeaderFiltering(t *testing.T) {
 		"Content-Encoding",
 		"Content-Language",
 		"Content-Type",
+		"Last-Event-Id",
 		"Range",
 		"User-Agent",
+		"accept",
 	}
-	stripped := []string{
-		"Authorization",
-		"Proxy-Authorization",
-		"Cookie",
-		"Referer",
-		"X-Api-Key",
+	qualifyingHeaders = []string{
+		"Content-Digest",
+		"Content-Disposition",
+		"Content-Md5",
+		"Content-Range",
+		"Digest",
 		"Idempotency-Key",
-		"Traceparent",
-		"Date",
+		"If-Match",
+		"If-Modified-Since",
+		"If-None-Match",
+		"If-Range",
+		"If-Unmodified-Since",
+		"Repr-Digest",
+		"X-Http-Method",
+		"X-Http-Method-Override",
+		"X-Idempotency-Key",
+		"X-Method-Override",
+	}
+	strippedHeaders = []string{
+		"Authorization",
+		"Baggage",
 		"Content-Length",
+		"Cookie",
+		"Date",
+		"Proxy-Authorization",
+		"Referer",
+		"Traceparent",
+		"Tracestate",
+		"X-Api-Key",
 		"X-Custom-Header",
 		"x-lower-secret",
 	}
+)
 
-	t.Run("same origin keeps all headers", func(t *testing.T) {
-		t.Parallel()
-		check := WrapCheckRedirect(nil)
-		first := makeReq(t, "https://api.example.com:443/start", fullTestHeaders())
-		next := makeReq(t, "https://API.EXAMPLE.COM/dest", fullTestHeaders())
+// fullTestHeaders sets every listed header to "value".
+func fullTestHeaders() http.Header {
+	h := http.Header{}
+	for _, k := range slices.Concat(describingHeaders, qualifyingHeaders, strippedHeaders) {
+		h[k] = []string{"value"}
+	}
+	return h
+}
 
-		if err := check(next, []*http.Request{first}); err != nil {
-			t.Fatalf("check: %v", err)
-		}
-		for _, k := range append(append([]string{}, allowed...), stripped...) {
-			if len(next.Header[k]) == 0 {
-				t.Errorf("same-origin redirect dropped header %q", k)
+func TestWrapCheckRedirectHeaderFiltering(t *testing.T) {
+	t.Parallel()
+
+	type hop struct{ method, url string }
+	cases := []struct {
+		name string
+		hops []hop // the last one is the request that CheckRedirect judges
+		want [][]string
+	}{
+		{
+			name: "same origin keeps everything",
+			hops: []hop{{"GET", "https://api.example.com:443/a"}, {"GET", "https://API.EXAMPLE.COM/b"}},
+			want: [][]string{describingHeaders, qualifyingHeaders, strippedHeaders},
+		},
+		{
+			name: "same origin keeps everything on a changed method",
+			hops: []hop{{"POST", "https://api.example.com/a"}, {"GET", "https://api.example.com/b"}},
+			want: [][]string{describingHeaders, qualifyingHeaders, strippedHeaders},
+		},
+		{
+			name: "another origin",
+			hops: []hop{{"PUT", "https://api.example.com/a"}, {"PUT", "https://sub.api.example.com/b"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "another origin, the empty method is GET",
+			hops: []hop{{"", "https://api.example.com/a"}, {"GET", "https://other.example.com/b"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "another origin, the empty method is kept",
+			hops: []hop{{"", "https://api.example.com/a"}, {"", "https://other.example.com/b"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "another origin, a write turned into a GET",
+			hops: []hop{{"PUT", "https://api.example.com/a"}, {"GET", "https://other.example.com/b"}},
+			want: [][]string{describingHeaders},
+		},
+		{
+			name: "another origin, the method changed on an earlier hop",
+			hops: []hop{{"POST", "https://api.example.com/a"}, {"GET", "https://api.example.com/b"}, {"GET", "https://other.example.com/c"}},
+			want: [][]string{describingHeaders},
+		},
+		{
+			name: "a second hop on the other origin",
+			hops: []hop{{"GET", "https://api.example.com/a"}, {"GET", "https://other.example.com/b"}, {"GET", "https://other.example.com/c"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "a hop back to the first origin",
+			hops: []hop{{"GET", "https://api.example.com/a"}, {"GET", "https://other.example.com/b"}, {"GET", "https://api.example.com/c"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "a second hop after coming back",
+			hops: []hop{{"GET", "https://api.example.com/a"}, {"GET", "https://other.example.com/b"}, {"GET", "https://api.example.com/c"}, {"GET", "https://api.example.com/d"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+		{
+			name: "a hop back when the chain left late",
+			hops: []hop{{"GET", "https://api.example.com/a"}, {"GET", "https://api.example.com/b"}, {"GET", "https://other.example.com/c"}, {"GET", "https://api.example.com/d"}},
+			want: [][]string{describingHeaders, qualifyingHeaders},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			reqs := make([]*http.Request, len(tc.hops))
+			for i, h := range tc.hops {
+				reqs[i] = makeReq(t, h.url, fullTestHeaders())
+				reqs[i].Method = h.method
 			}
-		}
-	})
-
-	t.Run("off origin keeps only message headers", func(t *testing.T) {
-		t.Parallel()
-		check := WrapCheckRedirect(nil)
-		first := makeReq(t, "https://api.example.com/start", fullTestHeaders())
-		next := makeReq(t, "https://sub.api.example.com/dest", fullTestHeaders())
-
-		if err := check(next, []*http.Request{first}); err != nil {
-			t.Fatalf("check: %v", err)
-		}
-		for _, k := range allowed {
-			if len(next.Header[k]) == 0 {
-				t.Errorf("off-origin redirect dropped allowed header %q", k)
+			req, via := reqs[len(reqs)-1], reqs[:len(reqs)-1]
+			if err := WrapCheckRedirect(nil)(req, via); err != nil {
+				t.Fatalf("check: %v", err)
 			}
-		}
-		rawNext := map[string][]string(next.Header)
-		if len(rawNext["accept"]) == 0 {
-			t.Error("off-origin redirect dropped non-canonical allowed header \"accept\"")
-		}
-		for _, k := range stripped {
-			if len(next.Header[k]) != 0 {
-				t.Errorf("off-origin redirect preserved disallowed header %q = %v", k, next.Header[k])
-			}
-		}
-	})
 
-	t.Run("hop back to initial origin after leaving stays foreign", func(t *testing.T) {
-		t.Parallel()
-		check := WrapCheckRedirect(nil)
-		hop0 := makeReq(t, "https://api.example.com/a", fullTestHeaders())
-		hop1 := makeReq(t, "https://other.example.com/b", nil)
-		hop2 := makeReq(t, "https://api.example.com/c", fullTestHeaders())
-
-		if err := check(hop2, []*http.Request{hop0, hop1}); err != nil {
-			t.Fatalf("check: %v", err)
-		}
-		for _, k := range allowed {
-			if len(hop2.Header[k]) == 0 {
-				t.Errorf("A->B->A redirect dropped allowed header %q", k)
+			got := slices.Sorted(maps.Keys(req.Header))
+			want := slices.Sorted(slices.Values(slices.Concat(tc.want...)))
+			if !slices.Equal(got, want) {
+				t.Errorf("headers = %q\nwant %q", got, want)
 			}
-		}
-		for _, k := range stripped {
-			if len(hop2.Header[k]) != 0 {
-				t.Errorf("A->B->A redirect preserved disallowed header %q = %v", k, hop2.Header[k])
+			if len(via[0].Header) != len(fullTestHeaders()) {
+				t.Error("the first request lost a header")
 			}
-		}
-	})
+		})
+	}
 }
 
 func TestWrapCheckRedirectHTTPSDowngrade(t *testing.T) {
@@ -415,6 +448,33 @@ func TestWrapCheckRedirectHTTPSDowngrade(t *testing.T) {
 			}
 			if got := target.Header.Get("X-Api-Key"); got != "" {
 				t.Fatalf("cross-origin allowed redirect still carried X-Api-Key = %q", got)
+			}
+		})
+	}
+}
+
+func TestWrapCheckRedirectJudgesTheURLTheCallbackLeaves(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		location string
+		scheme   string
+		want     error
+	}{
+		{"http upgraded to https is followed", "http://api.example.com/next", "https", nil},
+		{"https downgraded to http is refused", "https://api.example.com/next", "http", ErrHTTPSDowngrade},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			check := WrapCheckRedirect(func(req *http.Request, _ []*http.Request) error {
+				req.URL.Scheme = tc.scheme
+				return nil
+			})
+			via := []*http.Request{makeReq(t, "https://api.example.com/start", nil)}
+			if err := check(makeReq(t, tc.location, nil), via); !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
 	}
@@ -594,8 +654,8 @@ func TestWrapCheckRedirectHostOverride(t *testing.T) {
 		if next.Host != "" {
 			t.Fatalf("next.Host = %q, want empty", next.Host)
 		}
-		if got := next.Header.Get("Accept"); got != "application/json" {
-			t.Fatalf("Accept = %q, want \"application/json\"", got)
+		if got := next.Header.Get("Accept"); got != "value" {
+			t.Fatalf("Accept = %q, want \"value\"", got)
 		}
 	})
 
@@ -645,8 +705,8 @@ func TestWrapCheckRedirectHostOverride(t *testing.T) {
 				t.Errorf("virtual-host shift preserved %s = %q", k, v)
 			}
 		}
-		if got := next.Header.Get("Accept"); got != "application/json" {
-			t.Errorf("Accept = %q, want \"application/json\"", got)
+		if got := next.Header.Get("Accept"); got != "value" {
+			t.Errorf("Accept = %q, want \"value\"", got)
 		}
 	})
 

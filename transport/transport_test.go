@@ -9,6 +9,8 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,17 +46,27 @@ func TestWithMaxRedirectsZeroDoesNotFollow(t *testing.T) {
 func TestWithMaxRedirectsCaps(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/next", http.StatusFound)
-	}))
-	t.Cleanup(srv.Close)
+	for _, n := range []int{1, 2, 12} { // 12 is above net/http's default of 10
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			t.Parallel()
 
-	tr := transport.New(transport.WithMaxRedirects(2))
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/start", nil)
-	resp, err := tr.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("expected error after exceeding redirect cap")
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Redirect(w, r, "/next", http.StatusFound)
+			}))
+			t.Cleanup(srv.Close)
+
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+			resp, err := transport.New(transport.WithMaxRedirects(n)).Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				t.Fatal("expected an error after exceeding the cap")
+			}
+			if got := int(requests.Load()); got != n {
+				t.Errorf("requests = %d, want %d", got, n)
+			}
+		})
 	}
 }
 
@@ -315,147 +327,67 @@ func TestRedirectHopBackToOriginDropsCredentials(t *testing.T) {
 func TestHTTPSDowngradeChains(t *testing.T) {
 	t.Parallel()
 
-	t.Run("https to http refused without dialing plaintext", func(t *testing.T) {
-		t.Parallel()
-		var plainHits atomic.Int32
-		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			plainHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(plain.Close)
+	cases := []struct {
+		chain   []string // the scheme of each server, every one on its own port
+		refused bool
+	}{
+		{[]string{"https", "http"}, true},
+		{[]string{"https", "https", "http"}, true},
+		{[]string{"http", "https", "http"}, true},
+		{[]string{"http", "http"}, false},
+		{[]string{"http", "https"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.chain, " to "), func(t *testing.T) {
+			t.Parallel()
 
-		api := httptest.NewTLSServer(http.RedirectHandler(plain.URL+"/?token=supersecret", http.StatusFound))
-		t.Cleanup(api.Close)
+			received := make(chan http.Header, 1)
+			var next http.Handler = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				received <- r.Header.Clone()
+			})
+			// Trusts the certificate that every httptest TLS server uses.
+			trusted := httptest.NewTLSServer(nil)
+			t.Cleanup(trusted.Close)
+			var start string
+			for _, scheme := range slices.Backward(tc.chain) {
+				serve := httptest.NewServer
+				if scheme == "https" {
+					serve = httptest.NewTLSServer
+				}
+				srv := serve(next)
+				t.Cleanup(srv.Close)
+				start, next = srv.URL, http.RedirectHandler(srv.URL+"/next", http.StatusFound)
+			}
 
-		tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
-		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
-		resp, err := tr.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected error refusing https -> http redirect")
-		}
-		if plainHits.Load() != 0 {
-			t.Fatalf("plaintext server received %d requests, want 0", plainHits.Load())
-		}
-		var ue *url.Error
-		if errors.As(err, &ue) && strings.Contains(ue.Err.Error(), "supersecret") {
-			t.Fatalf("underlying redirect error leaked query secret: %q", ue.Err.Error())
-		}
-	})
-
-	t.Run("https to https to http refused", func(t *testing.T) {
-		t.Parallel()
-		var plainHits atomic.Int32
-		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			plainHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(plain.Close)
-
-		mid := httptest.NewTLSServer(http.RedirectHandler(plain.URL+"/plain", http.StatusFound))
-		t.Cleanup(mid.Close)
-
-		api := httptest.NewTLSServer(http.RedirectHandler(mid.URL+"/mid", http.StatusFound))
-		t.Cleanup(api.Close)
-
-		tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
-		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
-		resp, err := tr.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected error refusing https -> https -> http redirect")
-		}
-		if plainHits.Load() != 0 {
-			t.Fatalf("plaintext server received %d requests, want 0", plainHits.Load())
-		}
-	})
-
-	t.Run("http to https to http refused", func(t *testing.T) {
-		t.Parallel()
-		var plainHits atomic.Int32
-		plainEnd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			plainHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(plainEnd.Close)
-
-		mid := httptest.NewTLSServer(http.RedirectHandler(plainEnd.URL+"/plain", http.StatusFound))
-		t.Cleanup(mid.Close)
-
-		start := httptest.NewServer(http.RedirectHandler(mid.URL+"/mid", http.StatusFound))
-		t.Cleanup(start.Close)
-
-		tr := transport.New(transport.WithRoundTripper(mid.Client().Transport))
-		req, _ := http.NewRequest(http.MethodGet, start.URL+"/start", nil)
-		resp, err := tr.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected error refusing http -> https -> http redirect")
-		}
-		if plainHits.Load() != 0 {
-			t.Fatalf("plaintext endpoint received %d requests, want 0", plainHits.Load())
-		}
-	})
-
-	t.Run("http to http cross-origin allowed with headers stripped", func(t *testing.T) {
-		t.Parallel()
-		var got http.Header
-		dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Clone()
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(dest.Close)
-
-		start := httptest.NewServer(http.RedirectHandler(dest.URL+"/dest", http.StatusFound))
-		t.Cleanup(start.Close)
-
-		tr := transport.New()
-		req, _ := http.NewRequest(http.MethodGet, start.URL+"/start", nil)
-		req.Header.Set("X-Api-Key", "secret")
-		req.Header.Set("Accept", "application/json")
-		resp, err := tr.Do(req)
-		if err != nil {
-			t.Fatalf("Do: %v", err)
-		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
-
-		if v := got.Get("X-Api-Key"); v != "" {
-			t.Errorf("http -> http cross-origin forwarded X-Api-Key = %q", v)
-		}
-		if v := got.Get("Accept"); v != "application/json" {
-			t.Errorf("http -> http cross-origin Accept = %q, want \"application/json\"", v)
-		}
-	})
-
-	t.Run("http to https allowed with headers stripped", func(t *testing.T) {
-		t.Parallel()
-		var got http.Header
-		dest := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got = r.Header.Clone()
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(dest.Close)
-
-		start := httptest.NewServer(http.RedirectHandler(dest.URL+"/dest", http.StatusFound))
-		t.Cleanup(start.Close)
-
-		tr := transport.New(transport.WithRoundTripper(dest.Client().Transport))
-		req, _ := http.NewRequest(http.MethodGet, start.URL+"/start", nil)
-		req.Header.Set("X-Api-Key", "secret")
-		req.Header.Set("Accept", "application/json")
-		resp, err := tr.Do(req)
-		if err != nil {
-			t.Fatalf("Do: %v", err)
-		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
-
-		if v := got.Get("X-Api-Key"); v != "" {
-			t.Errorf("http -> https forwarded X-Api-Key = %q", v)
-		}
-		if v := got.Get("Accept"); v != "application/json" {
-			t.Errorf("http -> https Accept = %q, want \"application/json\"", v)
-		}
-	})
+			req, _ := http.NewRequest(http.MethodGet, start, nil)
+			req.Header.Set("X-Api-Key", "secret")
+			req.Header.Set("Accept", "application/json")
+			resp, err := transport.New(transport.WithRoundTripper(trusted.Client().Transport)).Do(req)
+			if tc.refused {
+				if !errors.Is(err, transport.ErrHTTPSDowngrade) {
+					t.Fatalf("err = %v, want ErrHTTPSDowngrade", err)
+				}
+				if len(received) != 0 {
+					t.Fatal("the plaintext server was contacted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			if len(received) != 1 {
+				t.Fatal("the last server was never reached")
+			}
+			got := <-received
+			if v := got.Get("X-Api-Key"); v != "" {
+				t.Errorf("X-Api-Key = %q, want it dropped", v)
+			}
+			if v := got.Get("Accept"); v != "application/json" {
+				t.Errorf("Accept = %q, want it kept", v)
+			}
+		})
+	}
 }
 
 func TestWithMaxRedirectsZeroOnHTTPSDowngradeReturns302(t *testing.T) {
@@ -554,10 +486,9 @@ func TestWithRedirectPolicyRunsAfterStrippingAndCannotDowngrade(t *testing.T) {
 			}),
 		)
 		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
-		resp, err := tr.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			t.Fatal("expected error refusing https -> http despite custom policy returning nil")
+		_, err := tr.Do(req)
+		if !errors.Is(err, transport.ErrHTTPSDowngrade) {
+			t.Fatalf("err = %v, want ErrHTTPSDowngrade", err)
 		}
 		if plainHits.Load() != 0 {
 			t.Fatalf("plaintext server received %d requests, want 0", plainHits.Load())

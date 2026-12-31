@@ -20,19 +20,11 @@
 //
 // # Redirect handling
 //
-// When an *http.Client is passed directly to [New] or [NewStaged], the pipeline
-// wraps a shallow copy of it (leaving the caller's client untouched) so
-// cross-origin redirects (including effective Host shifts) clear req.Host and
-// strip non-message headers (credentials, cookies, Referer, custom headers),
-// and redirects from https to a non-https scheme are refused. Note that a
-// 307/308 redirect to another https origin still delivers the request body
-// unless stopped in CheckRedirect, and three cases fall outside this wrapper:
-// (1) a custom [Transporter] that wraps its own *http.Client, (2) credentials
-// added by an http.RoundTripper below http.Client, and (3) cookies managed by
-// an http.Client.Jar — when a caller configures a Jar, net/http attaches
-// matching jar cookies after CheckRedirect per RFC 6265 (only request-header
-// Cookie values are stripped, though clearing req.Host off-origin prevents
-// virtual-host cookie leakage on scheme-relative redirects).
+// net/http follows redirects below the pipeline. [New] and [NewStaged] guard an
+// *http.Client passed to them, so that credentials stay on their origin and off
+// plaintext connections. Package [github.com/dexpace/go-sdk/transport] documents
+// the rules and what they do not cover, notably a custom [Transporter] that wraps
+// its own *http.Client.
 //
 // # Stage ordering
 //
