@@ -6,6 +6,7 @@ package transport_test
 import (
 	"errors"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -201,7 +202,10 @@ func TestSubdomainRedirectStripsCredentialsAndKeepsMessageHeaders(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var got http.Header
+			var (
+				got              http.Header
+				gotContentLength int64
+			)
 			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Hostname() == "api.example.com" {
 					return &http.Response{
@@ -212,6 +216,7 @@ func TestSubdomainRedirectStripsCredentialsAndKeepsMessageHeaders(t *testing.T) 
 					}, nil
 				}
 				got = r.Header.Clone()
+				gotContentLength = r.ContentLength
 				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
 			})
 
@@ -228,6 +233,7 @@ func TestSubdomainRedirectStripsCredentialsAndKeepsMessageHeaders(t *testing.T) 
 			req.Header.Set("X-Api-Key", "api-secret")
 			req.Header.Set("Cookie", "sid=secret")
 			req.Header.Set("X-Custom", "drop-me")
+			req.Header.Set("Content-Length", "999")
 			req.Header.Set("Accept", "application/json")
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("User-Agent", "dexpace-test/1.0")
@@ -238,7 +244,7 @@ func TestSubdomainRedirectStripsCredentialsAndKeepsMessageHeaders(t *testing.T) 
 			}
 			t.Cleanup(func() { _ = resp.Body.Close() })
 
-			for _, dropped := range []string{"Authorization", "X-Api-Key", "Cookie", "X-Custom", "Referer"} {
+			for _, dropped := range []string{"Authorization", "X-Api-Key", "Cookie", "X-Custom", "Referer", "Content-Length"} {
 				if v := got.Get(dropped); v != "" {
 					t.Errorf("subdomain redirect forwarded %s = %q", dropped, v)
 				}
@@ -247,6 +253,9 @@ func TestSubdomainRedirectStripsCredentialsAndKeepsMessageHeaders(t *testing.T) 
 				if v := got.Get(k); v != want {
 					t.Errorf("subdomain redirect %s = %q, want %q", k, v, want)
 				}
+			}
+			if tc.body != "" && gotContentLength != int64(len(tc.body)) {
+				t.Errorf("subdomain 307 redirect req.ContentLength = %d, want %d", gotContentLength, len(tc.body))
 			}
 		})
 	}
@@ -624,4 +633,207 @@ func TestDefaultRedirectCapEnforced(t *testing.T) {
 	if got := hits.Load(); got != 10 {
 		t.Fatalf("hits = %d, want 10", got)
 	}
+}
+
+func TestHostOverrideRedirects(t *testing.T) {
+	t.Parallel()
+
+	t.Run("scheme-relative redirect clears Host and prevents jar cookie leak", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			attackerHost string
+			attackerHdr  http.Header
+		)
+		attacker := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attackerHost = r.Host
+			attackerHdr = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(attacker.Close)
+
+		attackerURL, err := url.Parse(attacker.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", attacker.URL, err)
+		}
+
+		var (
+			originHost   string
+			originCookie string
+		)
+		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originHost = r.Host
+			originCookie = r.Header.Get("Cookie")
+			// Scheme-relative Location: net/http considers !url.Parse(loc).IsAbs()
+			// and would otherwise preserve req.Host onto attacker.
+			w.Header().Set("Location", "//"+attackerURL.Host+"/steal")
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(api.Close)
+
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatalf("cookiejar.New: %v", err)
+		}
+		vhostURL, err := url.Parse("https://secret-api.example.com/")
+		if err != nil {
+			t.Fatalf("url.Parse: %v", err)
+		}
+		jar.SetCookies(vhostURL, []*http.Cookie{{
+			Name:     "session",
+			Value:    "vhost-secret",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		}})
+
+		callerClient := api.Client()
+		callerClient.Jar = jar
+		tr := transport.New(transport.WithClient(callerClient))
+
+		req, err := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest: %v", err)
+		}
+		req.Host = "secret-api.example.com"
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("X-Api-Key", "api-secret")
+		req.Header.Set("X-Custom", "private")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := tr.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if originHost != "secret-api.example.com" {
+			t.Fatalf("precondition: origin Host = %q, want \"secret-api.example.com\"", originHost)
+		}
+		if originCookie != "session=vhost-secret" {
+			t.Fatalf("precondition: origin Cookie = %q, want \"session=vhost-secret\"", originCookie)
+		}
+		if attackerHost != attackerURL.Host {
+			t.Errorf("attacker Host = %q, want %q (custom Host leaked)", attackerHost, attackerURL.Host)
+		}
+		for _, dropped := range []string{"Cookie", "Authorization", "X-Api-Key", "X-Custom", "Referer"} {
+			if v := attackerHdr.Get(dropped); v != "" {
+				t.Errorf("scheme-relative redirect leaked %s = %q to attacker", dropped, v)
+			}
+		}
+		if got := attackerHdr.Get("Accept"); got != "application/json" {
+			t.Errorf("attacker Accept = %q, want \"application/json\"", got)
+		}
+	})
+
+	t.Run("absolute redirect to same URL host drops credentials on virtual-host shift", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			destHost string
+			destHdr  http.Header
+			api      *httptest.Server
+		)
+		api = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/start" {
+				// Absolute redirect to the same URL host clears req.Host in net/http,
+				// shifting the virtual host from tenant-a.example.com to api's host.
+				w.Header().Set("Location", api.URL+"/dest")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			destHost = r.Host
+			destHdr = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(api.Close)
+
+		apiURL, err := url.Parse(api.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", api.URL, err)
+		}
+
+		tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
+		req, err := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest: %v", err)
+		}
+		req.Host = "tenant-a.example.com"
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("X-Api-Key", "api-secret")
+		req.Header.Set("Cookie", "sid=secret")
+		req.Header.Set("X-Custom", "private")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := tr.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if destHost != apiURL.Host {
+			t.Fatalf("dest Host = %q, want %q", destHost, apiURL.Host)
+		}
+		for _, dropped := range []string{"Authorization", "X-Api-Key", "Cookie", "X-Custom", "Referer"} {
+			if v := destHdr.Get(dropped); v != "" {
+				t.Errorf("virtual-host shift forwarded %s = %q", dropped, v)
+			}
+		}
+		if got := destHdr.Get("Accept"); got != "application/json" {
+			t.Errorf("virtual-host shift Accept = %q, want \"application/json\"", got)
+		}
+	})
+
+	t.Run("relative same-origin redirect preserves Host override and credentials", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			nextHost string
+			nextHdr  http.Header
+		)
+		api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/start" {
+				w.Header().Set("Location", "/next")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			nextHost = r.Host
+			nextHdr = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(api.Close)
+
+		tr := transport.New(transport.WithRoundTripper(api.Client().Transport))
+		req, err := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest: %v", err)
+		}
+		req.Host = "tenant-a.example.com"
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("X-Api-Key", "api-secret")
+		req.Header.Set("Cookie", "sid=secret")
+		req.Header.Set("X-Custom", "keep-me")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := tr.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if nextHost != "tenant-a.example.com" {
+			t.Fatalf("same-origin relative redirect Host = %q, want \"tenant-a.example.com\"", nextHost)
+		}
+		for k, want := range map[string]string{
+			"Authorization": "Bearer secret",
+			"X-Api-Key":     "api-secret",
+			"Cookie":        "sid=secret",
+			"X-Custom":      "keep-me",
+			"Accept":        "application/json",
+		} {
+			if v := nextHdr.Get(k); v != want {
+				t.Errorf("same-origin relative redirect %s = %q, want %q", k, v, want)
+			}
+		}
+	})
 }

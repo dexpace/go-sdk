@@ -15,13 +15,14 @@
 //
 //   - Once a redirect chain leaves the initial request's origin — scheme,
 //     ASCII-case-folded hostname (subdomains and trailing dots are distinct
-//     origins), and normalized default port (80 for http, 443 for https) — only
-//     message-describing headers (Accept, Accept-Encoding, Accept-Language,
-//     Cache-Control, Content-Encoding, Content-Language, Content-Length,
-//     Content-Type, Range, User-Agent) are forwarded on that hop and every
-//     subsequent hop, including a hop back to the initial origin. Credentials
-//     (Authorization, Proxy-Authorization, Cookie, API-key headers), Referer,
-//     and other custom headers are stripped.
+//     origins), and normalized default port (80 for http, 443 for https),
+//     checked on both the request URL and the effective Host authority —
+//     req.Host is cleared and only message-describing headers (Accept,
+//     Accept-Encoding, Accept-Language, Cache-Control, Content-Encoding,
+//     Content-Language, Content-Type, Range, User-Agent) are forwarded on that
+//     hop and every subsequent hop, including a hop back to the initial origin.
+//     Credentials (Authorization, Proxy-Authorization, Cookie, API-key
+//     headers), Referer, and other custom headers are stripped.
 //   - Any redirect from https to a non-https scheme (including multi-hop chains
 //     that pass through https) is refused after any custom redirect policy runs,
 //     unless that policy stops following (for example with
@@ -30,9 +31,13 @@
 //     body; use [WithMaxRedirects](0) or [WithRedirectPolicy] to prevent
 //     cross-origin body delivery.
 //
-// Two cases fall outside this wrapper: (1) a custom [pipeline.Transporter] that
-// wraps its own *http.Client, and (2) credentials added by an http.RoundTripper
-// below http.Client.
+// Three cases fall outside this wrapper: (1) a custom [pipeline.Transporter]
+// that wraps its own *http.Client, (2) credentials added by an
+// http.RoundTripper below http.Client, and (3) cookies managed by an
+// http.Client.Jar — when a caller configures a Jar, net/http attaches matching
+// jar cookies after CheckRedirect per RFC 6265 (only request-header Cookie
+// values are stripped by this wrapper, though clearing req.Host off-origin
+// prevents virtual-host cookie leakage on scheme-relative redirects).
 package transport
 
 import (

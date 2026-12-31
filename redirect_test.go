@@ -75,9 +75,15 @@ func TestRedirectKeepsCredentialsOnOrigin(t *testing.T) {
 				)
 				resp, err := client.Do(req)
 				if err != nil {
+					if got != nil {
+						t.Errorf("%s (%s, %s) returned error %v yet still reached target", target.name, tr.name, a.name, err)
+					}
 					continue // refusing the redirect is fine
 				}
 				_ = resp.Body.Close()
+				if got == nil {
+					t.Fatalf("%s (%s, %s) succeeded without reaching target", target.name, tr.name, a.name)
+				}
 				if v := got.Get(a.header); v != "" {
 					t.Errorf("%s (%s, %s) received %s: %s", target.name, tr.name, a.name, a.header, v)
 				}
@@ -86,6 +92,78 @@ func TestRedirectKeepsCredentialsOnOrigin(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type redirectRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f redirectRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRedirectCrossHostHTTPSDropsCredentials(t *testing.T) {
+	t.Parallel()
+
+	auths := []struct {
+		name   string
+		header string
+		option dexpace.Option
+	}{
+		{"X-Api-Key", "X-Api-Key", dexpace.WithAPIKey("X-Api-Key", "secret")},
+		{"Bearer", "Authorization", dexpace.WithCredential(auth.StaticToken("secret"))},
+		{"Basic", "Authorization", dexpace.WithBasicAuth("user", "secret")},
+	}
+
+	for _, a := range auths {
+		t.Run(a.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, mode := range []string{"transport.New", "raw *http.Client"} {
+				var got http.Header
+				rt := redirectRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Hostname() == "api.example.com" {
+						return &http.Response{
+							StatusCode: http.StatusFound,
+							Header:     http.Header{"Location": {"https://other.example.com/dest"}},
+							Body:       http.NoBody,
+							Request:    r,
+						}, nil
+					}
+					got = r.Header.Clone()
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+				})
+
+				var tr pipeline.Transporter
+				if mode == "transport.New" {
+					tr = transport.New(transport.WithRoundTripper(rt))
+				} else {
+					tr = &http.Client{Transport: rt}
+				}
+
+				client := dexpace.New(
+					a.option,
+					dexpace.WithTransport(tr),
+					dexpace.WithRetry(retry.Options{MaxRetries: 3, BaseDelay: 1, MaxDelay: 1}),
+				)
+				req, err := http.NewRequest(http.MethodGet, "https://api.example.com/start?api_key=secret", nil)
+				if err != nil {
+					t.Fatalf("new request: %v", err)
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatalf("%s: Do: %v", mode, err)
+				}
+				_ = resp.Body.Close()
+
+				if got == nil {
+					t.Fatalf("%s: cross-host HTTPS target was never reached", mode)
+				}
+				if v := got.Get(a.header); v != "" {
+					t.Errorf("%s: cross-host HTTPS redirect leaked %s = %q", mode, a.header, v)
+				}
+				if v := got.Get("Referer"); v != "" {
+					t.Errorf("%s: cross-host HTTPS redirect leaked Referer = %q", mode, v)
+				}
+			}
+		})
 	}
 }
 
