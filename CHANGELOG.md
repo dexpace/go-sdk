@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `auth.NewCachedBearerTokenPolicy(cache, identity, cred, scopes...)` for
+  bearer-token caching with an explicit, deterministic identity key that can be
+  shared across processes or restarts (such as disk or Redis caches). Panics if
+  `cache` is nil, `identity` is empty, or `cred` is nil.
+
 ### Security
 
+- `auth.NewBearerTokenPolicyWithCache` and `dexpace.WithTokenCache` no longer
+  share cached tokens between clients constructed with different credentials and
+  the same scopes. Cache keys are now hex-encoded hashes combining length-prefixed
+  scopes with a per-process salted credential identity (never embedding raw
+  credential values in keys and never keeping dropped pointer credentials alive).
+  Credentials are the same when they are equal under `==`: clients that each construct
+  their own pointer, or that use a function or a struct with slices or maps as the
+  credential, now each request their own token.
+  Because auto-derived keys are salted per process, an external or on-disk
+  `TokenCache` written via `WithTokenCache` or `NewBearerTokenPolicyWithCache`
+  is read only by the process that wrote it; use
+  `auth.NewCachedBearerTokenPolicy` with an explicit identity name when cached
+  tokens must outlive the process.
 - `transport`, `pipeline`: redirects no longer carry credentials to another origin or to
   plaintext. This applies to the default client and to any `*http.Client` passed to
   `transport.WithClient`, `pipeline.New` or `dexpace.WithTransport`.
@@ -27,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `auth.TokenCache` keys are opaque digests instead of the space-joined scopes. Code that
+  seeds, reads or clears entries by scope no longer matches them. Entries that an earlier
+  version stored in an external cache are never read again and can be deleted.
+- `auth.InMemoryTokenCache` drops expired tokens as it grows, so it does not keep one entry
+  for every credential it has seen. Tokens without an expiry are still kept.
 - `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
   modified, and changes made to its fields afterwards have no effect.
 

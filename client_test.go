@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -791,6 +792,85 @@ func TestWithTokenCacheSharedAcrossClients(t *testing.T) {
 
 	if cred.calls != 1 {
 		t.Fatalf("GetToken calls = %d, want 1 (token cache shared across clients)", cred.calls)
+	}
+}
+
+type tenantCredential string
+
+func (t tenantCredential) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{Token: string(t)}, nil
+}
+
+func TestSharedCacheKeepsIdentitiesApart(t *testing.T) {
+	t.Parallel()
+
+	var got string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+	}))
+	t.Cleanup(srv.Close)
+
+	cache := auth.NewInMemoryTokenCache()
+	for _, name := range []tenantCredential{"tenant-a", "tenant-b"} {
+		client := dexpace.New(
+			dexpace.WithTransport(srv.Client()),
+			dexpace.WithCredential(name, "api"),
+			dexpace.WithTokenCache(cache),
+		)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if want := "Bearer " + string(name); got != want {
+			t.Errorf("%s's client sent %q, want %q", name, got, want)
+		}
+	}
+}
+
+// scopeCredential records the scopes it was asked for.
+type scopeCredential struct{ scopes []string }
+
+func (c *scopeCredential) GetToken(_ context.Context, opts auth.TokenRequestOptions) (auth.AccessToken, error) {
+	c.scopes = opts.Scopes
+	return auth.AccessToken{Token: "tok"}, nil
+}
+
+func TestWithCredentialRequestsScopes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		opts []dexpace.Option
+	}{
+		{name: "private cache"},
+		{name: "nil shared cache", opts: []dexpace.Option{dexpace.WithTokenCache(nil)}},
+		{name: "shared cache", opts: []dexpace.Option{dexpace.WithTokenCache(auth.NewInMemoryTokenCache())}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cred := &scopeCredential{}
+			var captured *http.Request
+			opts := append([]dexpace.Option{
+				dexpace.WithTransport(captureTransport(&captured)),
+				dexpace.WithCredential(cred, "read", "write"),
+			}, tc.opts...)
+			req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+			resp, err := dexpace.New(opts...).Do(req)
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+			if want := []string{"read", "write"}; !slices.Equal(cred.scopes, want) {
+				t.Errorf("credential was asked for scopes %q, want %q", cred.scopes, want)
+			}
+			if got := captured.Header.Get("Authorization"); got != "Bearer tok" {
+				t.Errorf("Authorization = %q, want %q", got, "Bearer tok")
+			}
+		})
 	}
 }
 
