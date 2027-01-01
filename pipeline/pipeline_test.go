@@ -5,9 +5,12 @@ package pipeline_test
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -345,4 +348,92 @@ func TestPipelineNewProtectsRawHTTPClientWithoutMutating(t *testing.T) {
 			t.Fatalf("restored X-Api-Key = %q, want \"secret\"", v)
 		}
 	})
+}
+
+type timeoutNetErr struct{ msg string }
+
+func (e timeoutNetErr) Error() string { return e.msg }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return false }
+
+func TestPipelineRedactsTransportURLError(t *testing.T) {
+	t.Parallel()
+
+	sentinel := timeoutNetErr{msg: "i/o timeout"}
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "direct *url.Error",
+			err: &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Get",
+				URL: "https://alice:pw@api.example.test/v1/items?api_key=s3cret&page=2",
+				Err: sentinel,
+			},
+		},
+		{
+			name: "wrapped *url.Error",
+			err: fmt.Errorf("custom transport: %w", &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Get",
+				URL: "https://alice:pw@api.example.test/v1/items?api_key=s3cret&page=2",
+				Err: sentinel,
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var seenByPolicy error
+			observer := pipeline.PolicyFunc(func(req *pipeline.Request) (*http.Response, error) {
+				resp, err := req.Next()
+				seenByPolicy = err
+				return resp, err
+			})
+			tr := transporterFunc(func(*http.Request) (*http.Response, error) {
+				return nil, tc.err
+			})
+
+			pl := pipeline.New(tr, observer)
+			req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/v1/items", nil)
+			_, err := pl.Do(req)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+
+			for _, label := range []struct {
+				name string
+				err  error
+			}{
+				{"policy", seenByPolicy},
+				{"caller", err},
+			} {
+				for _, secret := range []string{"alice", "pw", "s3cret", "page=2"} {
+					if strings.Contains(label.err.Error(), secret) {
+						t.Errorf("%s error %q leaked %q", label.name, label.err.Error(), secret)
+					}
+				}
+				var ue *url.Error
+				if !errors.As(label.err, &ue) {
+					t.Fatalf("%s: errors.As(*url.Error) failed", label.name)
+				}
+				if ue.Op != "Get" {
+					t.Errorf("%s: ue.Op = %q, want Get", label.name, ue.Op)
+				}
+				if ue.URL != "https://api.example.test/v1/items?api_key=REDACTED&page=REDACTED" {
+					t.Errorf("%s: ue.URL = %q, want redacted URL", label.name, ue.URL)
+				}
+				if !errors.Is(label.err, sentinel) {
+					t.Errorf("%s: errors.Is lost sentinel cause", label.name)
+				}
+				var ne net.Error
+				if !errors.As(label.err, &ne) || !ne.Timeout() {
+					t.Errorf("%s: net.Error.Timeout() = false, want true", label.name)
+				}
+			}
+		})
+	}
 }

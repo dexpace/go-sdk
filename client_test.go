@@ -27,6 +27,7 @@ import (
 	"github.com/dexpace/go-sdk/instrumentation"
 	"github.com/dexpace/go-sdk/pipeline"
 	"github.com/dexpace/go-sdk/retry"
+	"github.com/dexpace/go-sdk/transport"
 )
 
 type transporterFunc func(*http.Request) (*http.Response, error)
@@ -895,4 +896,207 @@ func TestWithConfigAppliesHTTPTimeout(t *testing.T) {
 		_ = resp.Body.Close()
 		t.Fatal("expected a timeout error from the 30ms DEXPACE_HTTP_TIMEOUT")
 	}
+}
+
+func TestErrorTextIsRedacted(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(nil)
+	target := srv.URL
+	srv.Close() // connections are now refused
+
+	var log bytes.Buffer
+	client := dexpace.New(
+		dexpace.WithLogging(slog.New(slog.NewTextHandler(&log, nil))),
+		dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+	)
+	req, _ := http.NewRequest(http.MethodGet, target+"/x?api_key=s3cret", nil)
+	_, err := client.Do(req)
+	if err == nil {
+		t.Fatal("expected a connection-refused error")
+	}
+	if strings.Contains(log.String(), "s3cret") {
+		t.Errorf("the log record contains the key: %s", log.String())
+	}
+	if strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("the returned error contains the key: %v", err)
+	}
+	if !strings.Contains(err.Error(), "api_key=REDACTED") {
+		t.Errorf("the returned error should preserve the redacted key: %v", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("expected *url.Error, got %T", err)
+	}
+	if strings.Contains(ue.URL, "s3cret") {
+		t.Errorf("url.Error.URL contains the key: %q", ue.URL)
+	}
+}
+
+type recordingSpan struct {
+	errs []error
+}
+
+func (s *recordingSpan) SetAttributes(...instrumentation.Attr) {}
+func (s *recordingSpan) RecordError(err error)                 { s.errs = append(s.errs, err) }
+func (s *recordingSpan) End()                                  {}
+func (s *recordingSpan) Context() instrumentation.SpanContext  { return instrumentation.SpanContext{} }
+
+type recordingTracer struct{ span *recordingSpan }
+
+func (tr *recordingTracer) StartSpan(ctx context.Context, _ string) (context.Context, instrumentation.Span) {
+	return ctx, tr.span
+}
+
+func TestErrorTextIsRedactedInTracingSpan(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(nil)
+	target := srv.URL
+	srv.Close()
+
+	span := &recordingSpan{}
+	client := dexpace.New(
+		dexpace.WithTracing(&recordingTracer{span: span}),
+		dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+	)
+	req, _ := http.NewRequest(http.MethodGet, target+"/x?api_key=s3cret", nil)
+	_, err := client.Do(req)
+	if err == nil {
+		t.Fatal("expected a connection-refused error")
+	}
+	if len(span.errs) != 1 {
+		t.Fatalf("RecordError calls = %d, want 1", len(span.errs))
+	}
+	if strings.Contains(span.errs[0].Error(), "s3cret") {
+		t.Errorf("Span.RecordError leaked the key: %v", span.errs[0])
+	}
+	if !strings.Contains(span.errs[0].Error(), "api_key=REDACTED") {
+		t.Errorf("Span.RecordError missing redacted query: %v", span.errs[0])
+	}
+}
+
+func TestWithErrorsRedactsContextErrorURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		cause error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tr := errTransport(&url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Get",
+				URL: "https://user:pass@api.example.test/x?api_key=s3cret",
+				Err: tc.cause,
+			})
+			client := dexpace.New(
+				dexpace.WithTransport(tr),
+				dexpace.WithErrors(),
+				dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+			)
+			req, _ := http.NewRequest(http.MethodGet, "https://user:pass@api.example.test/x?api_key=s3cret", nil)
+			_, err := client.Do(req)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+
+			var te *httperr.TransportError
+			if errors.As(err, &te) {
+				t.Fatal("context error must not be wrapped as *TransportError")
+			}
+			if !errors.Is(err, tc.cause) {
+				t.Fatalf("err = %v, want %v", err, tc.cause)
+			}
+			for _, secret := range []string{"user", "pass", "s3cret"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("returned error %q leaked %q", err.Error(), secret)
+				}
+			}
+			var ue *url.Error
+			if !errors.As(err, &ue) || strings.Contains(ue.URL, "s3cret") {
+				t.Errorf("url.Error = %v, want redacted URL", ue)
+			}
+		})
+	}
+}
+
+func TestFailedRedirectErrorURLIsRedacted(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refused target connection", func(t *testing.T) {
+		t.Parallel()
+
+		dead := httptest.NewServer(nil)
+		deadURL := dead.URL
+		dead.Close()
+
+		api := httptest.NewServer(http.RedirectHandler(deadURL+"/download?sig=s3cret", http.StatusFound))
+		t.Cleanup(api.Close)
+
+		var log bytes.Buffer
+		client := dexpace.New(
+			dexpace.WithLogging(slog.New(slog.NewTextHandler(&log, nil))),
+			dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+		)
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		resp, err := client.Do(req)
+		if resp != nil {
+			t.Cleanup(func() { _ = resp.Body.Close() })
+		}
+		if err == nil {
+			t.Fatal("expected error when redirect target refuses connections")
+		}
+		if strings.Contains(log.String(), "s3cret") {
+			t.Errorf("log leaked redirect secret: %s", log.String())
+		}
+		if strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("returned error leaked redirect secret: %v", err)
+		}
+		if !strings.Contains(err.Error(), "sig=REDACTED") {
+			t.Errorf("returned error missing redacted redirect query: %v", err)
+		}
+	})
+
+	t.Run("https downgrade", func(t *testing.T) {
+		t.Parallel()
+
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(plain.Close)
+
+		api := httptest.NewTLSServer(http.RedirectHandler(plain.URL+"/download?sig=s3cret", http.StatusFound))
+		t.Cleanup(api.Close)
+
+		var log bytes.Buffer
+		client := dexpace.New(
+			dexpace.WithTransport(api.Client()),
+			dexpace.WithLogging(slog.New(slog.NewTextHandler(&log, nil))),
+			dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+		)
+		req, _ := http.NewRequest(http.MethodGet, api.URL+"/start", nil)
+		resp, err := client.Do(req)
+		if resp != nil {
+			t.Cleanup(func() { _ = resp.Body.Close() })
+		}
+		if !errors.Is(err, transport.ErrHTTPSDowngrade) {
+			t.Fatalf("err = %v, want ErrHTTPSDowngrade", err)
+		}
+		if strings.Contains(log.String(), "s3cret") {
+			t.Errorf("log leaked refused redirect secret: %s", log.String())
+		}
+		if strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("returned error leaked refused redirect secret: %v", err)
+		}
+		if !strings.Contains(err.Error(), "sig=REDACTED") {
+			t.Errorf("returned error missing redacted redirect query: %v", err)
+		}
+	})
 }

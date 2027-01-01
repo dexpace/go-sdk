@@ -22,6 +22,9 @@ type Redactor struct {
 // and redacts all others. With no names, every query value is redacted
 // (default-deny).
 func New(allowedQueryParams ...string) *Redactor {
+	if len(allowedQueryParams) == 0 {
+		return &Redactor{}
+	}
 	allowed := make(map[string]struct{}, len(allowedQueryParams))
 	for _, p := range allowedQueryParams {
 		allowed[p] = struct{}{}
@@ -30,7 +33,7 @@ func New(allowedQueryParams ...string) *Redactor {
 }
 
 // Default is the default-deny redactor: it redacts every query-param value.
-var Default = New()
+var Default = &Redactor{}
 
 // URL returns a redacted string form of u: userinfo removed and every
 // non-allowlisted query-param value replaced with "REDACTED". Keys, path, and

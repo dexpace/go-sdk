@@ -57,6 +57,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Such a receiver now rejects every webhook from that sender. Compare
     `time.UnixMilli(ms)` with the current time instead, and pass the signed
     `"<ms>.<body>"` to `Verify`.
+- `pipeline`, `auth`, `pagination`, `httperr`: URLs inside `*url.Error` values
+  are now redacted (default-deny: userinfo stripped and query values replaced
+  with `REDACTED`, with a safe fallback for unparseable URLs) before reaching
+  logs, traces, or callers, while preserving `*url.Error`, `Op`, `Unwrap`, and
+  `Timeout`. Previously, `net/http` failures (including refused connections,
+  timeouts, context errors passed through `WithErrors`, and failed redirects),
+  failed `TokenCredential.GetToken` calls, and unparseable `pagination` next
+  links could leak query secrets and userinfo in error text.
+  - Not covered: an unparseable `Location` header that `net/http` formats
+    directly into the error message text outside `url.Error.URL`.
 
 ### Changed
 

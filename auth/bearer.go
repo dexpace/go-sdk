@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dexpace/go-sdk/header"
+	"github.com/dexpace/go-sdk/internal/redacterr"
 	"github.com/dexpace/go-sdk/pipeline"
 )
 
@@ -27,7 +28,8 @@ var ErrInsecureTransport = errors.New("auth: refusing to send credentials over a
 // BearerTokenPolicy attaches an "Authorization: Bearer <token>" header to every
 // request, fetching the token from a [TokenCredential] and storing it in a
 // [TokenCache]. The cached token is refreshed once it is within five minutes of
-// expiry.
+// expiry. Any *url.Error URL returned by [TokenCredential.GetToken] is redacted
+// (default-deny) before the error is wrapped and returned.
 //
 // The policy requires HTTPS and returns [ErrInsecureTransport] otherwise. It
 // implements pipeline.Policy and is safe for concurrent use.
@@ -150,7 +152,7 @@ func (p *BearerTokenPolicy) token(req *pipeline.Request) (string, error) {
 	}
 	tok, err := p.cred.GetToken(req.Raw().Context(), TokenRequestOptions{Scopes: p.scope})
 	if err != nil {
-		return "", fmt.Errorf("auth: acquire token: %w", err)
+		return "", fmt.Errorf("auth: acquire token: %w", redacterr.Error(err))
 	}
 	p.cache.Set(p.key, tok)
 	return tok.Token, nil

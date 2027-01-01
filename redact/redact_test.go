@@ -60,3 +60,15 @@ func TestPreservesPathAndFragmentNoQuery(t *testing.T) {
 		t.Fatalf("URL = %q, want path and fragment preserved", got)
 	}
 }
+
+func TestZeroValueRedactorMatchesDefault(t *testing.T) {
+	t.Parallel()
+
+	var zero redact.Redactor
+	u := mustURL(t, "https://user:pass@api.example.test/things?api_key=secret&page=2")
+	got := zero.URL(u)
+	want := redact.Default.URL(u)
+	if got != want {
+		t.Fatalf("zero.URL = %q, want %q", got, want)
+	}
+}

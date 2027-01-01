@@ -7,8 +7,11 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -489,5 +492,80 @@ func TestBearerSharedCacheConcurrent(t *testing.T) {
 		if c.calls < 1 {
 			t.Errorf("cred[%d].calls = %d, want >= 1", i, c.calls)
 		}
+	}
+}
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return false }
+
+func TestBearerRedactsGetTokenURLError(t *testing.T) {
+	t.Parallel()
+
+	cause := timeoutNetErr{}
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "direct *url.Error",
+			err: &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Post",
+				URL: "https://user:pass@idp.example.test/oauth/token?client_secret=s3cret",
+				Err: cause,
+			},
+		},
+		{
+			name: "wrapped *url.Error",
+			err: fmt.Errorf("oidc: %w", &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Post",
+				URL: "https://user:pass@idp.example.test/oauth/token?client_secret=s3cret",
+				Err: cause,
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pl := pipeline.New(
+				transporterFunc(func(req *http.Request) (*http.Response, error) {
+					t.Fatal("transport should not be reached when GetToken fails")
+					return nil, nil
+				}),
+				auth.NewBearerTokenPolicy(errCredential{err: tc.err}),
+			)
+
+			req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/v1/items", nil)
+			_, err := pl.Do(req)
+			if err == nil {
+				t.Fatal("expected error from failing GetToken")
+			}
+			for _, secret := range []string{"user", "pass", "s3cret"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("Error() %q leaked %q", err.Error(), secret)
+				}
+			}
+			var ue *url.Error
+			if !errors.As(err, &ue) {
+				t.Fatalf("errors.As(*url.Error) failed on %v", err)
+			}
+			if ue.Op != "Post" {
+				t.Errorf("ue.Op = %q, want Post", ue.Op)
+			}
+			if ue.URL != "https://idp.example.test/oauth/token?client_secret=REDACTED" {
+				t.Errorf("ue.URL = %q, want redacted URL", ue.URL)
+			}
+			if !errors.Is(err, cause) {
+				t.Error("errors.Is lost underlying cause")
+			}
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Error("net.Error.Timeout() = false, want true")
+			}
+		})
 	}
 }
