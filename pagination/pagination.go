@@ -6,6 +6,8 @@ package pagination
 import (
 	"context"
 	"iter"
+
+	"github.com/dexpace/go-sdk/internal/redacterr"
 )
 
 // Page is one page of results of type T together with the token needed to fetch
@@ -49,8 +51,9 @@ func New[T any](fetch FetchFunc[T], opts ...Option) *Pager[T] {
 
 // Pages returns an iterator over successive pages. Iteration stops after the
 // page whose NextToken is empty, when ctx is cancelled, when fetch returns an
-// error (delivered as the second value of the final iteration), or when the
-// WithMaxPages cap is reached. The iterator is single-pass.
+// error (delivered as the second value of the final iteration, with any
+// *url.Error URL redacted default-deny while preserving type, Op, and cause),
+// or when the WithMaxPages cap is reached. The iterator is single-pass.
 func (p *Pager[T]) Pages(ctx context.Context) iter.Seq2[Page[T], error] {
 	return func(yield func(Page[T], error) bool) {
 		token := ""
@@ -65,7 +68,7 @@ func (p *Pager[T]) Pages(ctx context.Context) iter.Seq2[Page[T], error] {
 			}
 			page, err := p.fetch(ctx, token)
 			if err != nil {
-				yield(Page[T]{}, err)
+				yield(Page[T]{}, redacterr.Error(err))
 				return
 			}
 			if !yield(page, nil) {

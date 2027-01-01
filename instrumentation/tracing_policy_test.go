@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -94,6 +95,40 @@ func TestTracingPolicyRecordsError(t *testing.T) {
 	}
 	if len(span.errs) != 1 || !errors.Is(span.errs[0], boom) {
 		t.Fatalf("RecordError = %v, want boom", span.errs)
+	}
+}
+
+func TestTracingPolicyRedactsRecordedErrorURL(t *testing.T) {
+	t.Parallel()
+
+	span := &fakeSpan{}
+	tr := &fakeTracer{span: span}
+	cause := errors.New("connection refused")
+	pl := pipeline.New(transporterFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: cause}
+	}), instrumentation.NewTracingPolicy(tr, nil))
+
+	req, _ := http.NewRequest(http.MethodGet, "https://user:pass@api.example.test/x?api_key=s3cret", nil)
+	_, err := pl.Do(req)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+
+	if len(span.errs) != 1 {
+		t.Fatalf("RecordError calls = %d, want 1", len(span.errs))
+	}
+	recorded := span.errs[0]
+	for _, secret := range []string{"user", "pass", "s3cret"} {
+		if strings.Contains(recorded.Error(), secret) {
+			t.Errorf("recorded error %q leaked %q", recorded.Error(), secret)
+		}
+	}
+	if !errors.Is(recorded, cause) {
+		t.Error("recorded error lost underlying cause")
+	}
+	var ue *url.Error
+	if !errors.As(recorded, &ue) || ue.URL != "https://api.example.test/x?api_key=REDACTED" {
+		t.Errorf("recorded *url.Error = %v, want redacted URL", ue)
 	}
 }
 

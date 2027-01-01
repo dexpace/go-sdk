@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/dexpace/go-sdk/internal/redacterr"
 	"github.com/dexpace/go-sdk/redact"
 )
 
@@ -31,14 +32,16 @@ type TransportError struct {
 
 // Error implements error. When the underlying cause is a *url.Error (as produced
 // by net/http), its message — which embeds the full, unredacted URL — is replaced
-// by the inner cause, so a query secret in the URL never reaches the error string.
-// The redacted URL is reported via the Method/URL fields instead.
+// by the inner cause (with any nested *url.Error URL redacted), so a query secret
+// in the URL never reaches the error string. The redacted URL is reported via the
+// Method/URL fields instead.
 func (e *TransportError) Error() string {
 	cause := e.Err
 	var ue *url.Error
 	if errors.As(e.Err, &ue) {
 		cause = ue.Err
 	}
+	cause = redacterr.Error(cause)
 	if e.URL == "" {
 		return fmt.Sprintf("transport error: %v", cause)
 	}
@@ -56,15 +59,16 @@ func (e *TransportError) Timeout() bool {
 }
 
 // FromError maps a transport-level error to the typed model. It returns nil for
-// a nil error and returns context cancellation/deadline errors unchanged (they
-// are the caller's deadline, not a transport fault). Any other error is wrapped
-// in a [TransportError] carrying req's method and redacted URL.
+// a nil error and passes through context cancellation/deadline errors without
+// wrapping them in a [TransportError] (they are the caller's deadline, not a
+// transport fault), redacting any *url.Error URL they carry. Any other error is
+// wrapped in a [TransportError] carrying req's method and redacted URL.
 func FromError(err error, req *http.Request) error {
 	if err == nil {
 		return nil
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+		return redacterr.Error(err)
 	}
 	te := &TransportError{Err: err}
 	if req != nil {

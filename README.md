@@ -100,8 +100,8 @@ wire a backend):
   redacted URLs (logs and traces); all other query values are redacted by default.
 
 URLs are redacted by default across logs, traces, and errors: userinfo is
-stripped and query values are redacted unless allowlisted with
-`WithRedactionAllowlist`.
+stripped and query values are redacted (default-deny in errors; allowlist
+query parameters for logs and traces with `WithRedactionAllowlist`).
 
 ### Authentication and configuration
 

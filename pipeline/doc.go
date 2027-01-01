@@ -26,6 +26,16 @@
 // the rules and what they do not cover, notably a custom [Transporter] that wraps
 // its own *http.Client.
 //
+// # Error redaction
+//
+// Every error returned by the terminal [Transporter] has its *url.Error URLs
+// redacted (default-deny: userinfo stripped and query values replaced with
+// "REDACTED", with a safe fallback for unparseable URLs) before any policy or
+// caller sees it. Concrete *url.Error values keep their type, Op, Unwrap chain,
+// and Timeout behavior so errors.Is, errors.As, and timeout checks work
+// unchanged. An unparseable Location header formatted directly into net/http's
+// error message text (outside url.Error.URL) is not scrubbed.
+//
 // # Stage ordering
 //
 // Most callers build a pipeline through the umbrella package's options, but the

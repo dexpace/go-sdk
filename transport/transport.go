@@ -56,8 +56,10 @@ import (
 
 // ErrHTTPSDowngrade is wrapped by the error of a request whose redirect was
 // refused because it leaves https for another scheme. Match it with errors.Is.
-// The *url.Error that net/http returns around it holds the refused Location
-// unredacted, so print it with care.
+// Calls through [github.com/dexpace/go-sdk/pipeline.Pipeline.Do] redact the URL
+// in the surrounding *url.Error; calling [Transport.Do] directly outside a
+// pipeline returns net/http's *url.Error with the refused Location unredacted,
+// so print it with care.
 var ErrHTTPSDowngrade = redirect.ErrHTTPSDowngrade
 
 // Transport is a pipeline.Transporter backed by an *http.Client.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/dexpace/go-sdk/internal/redacterr"
 	"github.com/dexpace/go-sdk/internal/redirect"
 )
 
@@ -47,6 +48,11 @@ func New(transport Transporter, policies ...Policy) Pipeline {
 
 // Do sends req through the pipeline and returns the transport's response. The
 // caller owns the returned response body and must close it.
+//
+// Any *url.Error URL in an error returned by the terminal transport is redacted
+// (default-deny: userinfo stripped and query values replaced with "REDACTED")
+// as it enters the pipeline, preserving the concrete *url.Error type, Op,
+// Unwrap chain, and Timeout behavior.
 func (p Pipeline) Do(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, errors.New("pipeline: Do called with a nil request")
@@ -59,11 +65,17 @@ func (p Pipeline) Do(req *http.Request) (*http.Response, error) {
 }
 
 // transportPolicy is the implicit terminal policy: it performs the round-trip
-// and never calls Next.
+// and never calls Next. It redacts *url.Error URLs as transport errors enter
+// the pipeline so logging, tracing, retry, error mapping, and direct callers
+// never receive URL secrets in error text.
 type transportPolicy struct {
 	transport Transporter
 }
 
 func (t transportPolicy) Do(req *Request) (*http.Response, error) {
-	return t.transport.Do(req.Raw())
+	resp, err := t.transport.Do(req.Raw())
+	if err != nil {
+		return resp, redacterr.Error(err)
+	}
+	return resp, nil
 }

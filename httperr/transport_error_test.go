@@ -116,3 +116,89 @@ func TestTransportErrorTimeout(t *testing.T) {
 		t.Fatal("Timeout() should be false for a non-net cause")
 	}
 }
+
+func TestFromErrorRedactsContextErrorURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		cause error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+				Op:  "Get",
+				URL: "https://user:pass@api.example.test/things?api_key=s3cret",
+				Err: tc.cause,
+			}
+			got := httperr.FromError(raw, newReq())
+
+			var te *httperr.TransportError
+			if errors.As(got, &te) {
+				t.Fatal("context error must NOT be wrapped as *TransportError")
+			}
+			if !errors.Is(got, tc.cause) {
+				t.Fatalf("FromError lost %v: %v", tc.cause, got)
+			}
+			for _, secret := range []string{"user", "pass", "s3cret"} {
+				if strings.Contains(got.Error(), secret) {
+					t.Errorf("Error() %q leaked %q", got.Error(), secret)
+				}
+			}
+			var ue *url.Error
+			if !errors.As(got, &ue) {
+				t.Fatalf("errors.As(*url.Error) failed on %T", got)
+			}
+			if ue.Op != "Get" {
+				t.Errorf("ue.Op = %q, want Get", ue.Op)
+			}
+			if ue.URL != "https://api.example.test/things?api_key=REDACTED" {
+				t.Errorf("ue.URL = %q, want redacted URL", ue.URL)
+			}
+		})
+	}
+}
+
+func TestTransportErrorRedactsNestedURLErrorInMessage(t *testing.T) {
+	t.Parallel()
+
+	innerCause := errors.New("bad redirect target")
+	innerUE := &url.Error{ //nolint:gosec // G101: synthetic URL with credentials to verify redaction
+		Op:  "Parse",
+		URL: "https://user:pass@cdn.example.test/file?sig=INNER_SECRET",
+		Err: innerCause,
+	}
+	outerUE := &url.Error{
+		Op:  "Get",
+		URL: "https://api.example.test/things?token=OUTER_SECRET",
+		Err: innerUE,
+	}
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "https", Host: "api.example.test", Path: "/things", RawQuery: "token=OUTER_SECRET"},
+	}
+
+	got := httperr.FromError(outerUE, req)
+	msg := got.Error()
+	for _, secret := range []string{"OUTER_SECRET", "INNER_SECRET", "user", "pass"} {
+		if strings.Contains(msg, secret) {
+			t.Errorf("Error() %q leaked %q", msg, secret)
+		}
+	}
+	if !strings.Contains(msg, "sig=REDACTED") {
+		t.Errorf("Error() %q missing redacted inner query", msg)
+	}
+	if !strings.Contains(msg, "bad redirect target") {
+		t.Errorf("Error() %q missing inner cause text", msg)
+	}
+	// Lossless unwrap must remain intact for direct FromError callers.
+	if !errors.Is(got, outerUE) || !errors.Is(got, innerCause) {
+		t.Error("Unwrap must still reach both outerUE and innerCause")
+	}
+}
