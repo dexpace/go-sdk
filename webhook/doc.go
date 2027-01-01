@@ -4,5 +4,5 @@
 // Package webhook verifies inbound webhook signatures. A [Verifier] checks an
 // HMAC-SHA256 signature against a payload in constant time, and VerifyTimestamp
 // adds a tolerance window over the common "<unix>.<body>" signed-payload scheme to
-// defeat replay.
+// limit replay to that window.
 package webhook

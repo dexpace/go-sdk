@@ -4,6 +4,7 @@
 package webhook
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,7 +16,8 @@ import (
 // defaultTolerance is the clock skew VerifyTimestamp allows unless overridden.
 const defaultTolerance = 5 * time.Minute
 
-// ErrSignatureMismatch is returned when a signature does not match the payload.
+// ErrSignatureMismatch is returned when a signature does not match the payload or
+// is not valid hex, and for every signature when the [Verifier] has no secret.
 var ErrSignatureMismatch = errors.New("webhook: signature mismatch")
 
 // ErrTimestampOutsideTolerance is returned when a timestamped payload is outside
@@ -23,6 +25,7 @@ var ErrSignatureMismatch = errors.New("webhook: signature mismatch")
 var ErrTimestampOutsideTolerance = errors.New("webhook: timestamp outside tolerance")
 
 // Sign returns the lowercase hex-encoded HMAC-SHA256 of payload keyed by secret.
+// It does not check secret: anyone can compute a signature made with an empty one.
 func Sign(secret, payload []byte) string {
 	return hex.EncodeToString(mac(secret, payload))
 }
@@ -34,7 +37,8 @@ func mac(secret, payload []byte) []byte {
 }
 
 // Verifier verifies HMAC-SHA256 webhook signatures. Build one with [NewVerifier];
-// it is safe for concurrent use.
+// it is safe for concurrent use. A zero-value Verifier has no secret and rejects
+// every signature with [ErrSignatureMismatch].
 type Verifier struct {
 	secret    []byte
 	tolerance time.Duration
@@ -53,9 +57,18 @@ func WithTolerance(d time.Duration) Option {
 	return func(v *Verifier) { v.tolerance = d }
 }
 
-// NewVerifier returns a Verifier keyed by secret.
+// NewVerifier returns a Verifier keyed by a copy of secret, so mutating secret
+// after construction does not affect verification. It panics if secret is empty or
+// holds only zero bytes, which is a programming error: check a secret that comes
+// from configuration before passing it.
 func NewVerifier(secret []byte, opts ...Option) *Verifier {
-	v := &Verifier{secret: secret, tolerance: defaultTolerance}
+	// HMAC-SHA256 pads a key to 64 bytes with zeros, so a buffer of up to 64 zero
+	// bytes that was never filled is the same key as an empty secret. A longer one is
+	// a different key, but just as easy to guess.
+	if len(bytes.Trim(secret, "\x00")) == 0 {
+		panic("webhook: NewVerifier requires a non-empty, non-zero secret")
+	}
+	v := &Verifier{secret: bytes.Clone(secret), tolerance: defaultTolerance}
 	for _, opt := range opts {
 		opt(v)
 	}
@@ -64,24 +77,33 @@ func NewVerifier(secret []byte, opts ...Option) *Verifier {
 
 // Verify reports whether sigHex is a valid hex-encoded HMAC-SHA256 signature of
 // payload, compared in constant time. It returns nil on a match and
-// ErrSignatureMismatch otherwise, including when sigHex is not valid hex.
+// [ErrSignatureMismatch] otherwise, including when sigHex is not valid hex or v
+// has no secret.
 func (v *Verifier) Verify(payload []byte, sigHex string) error {
+	if len(v.secret) == 0 {
+		return ErrSignatureMismatch
+	}
 	return verifyMAC(mac(v.secret, payload), sigHex)
 }
 
 // VerifyTimestamp verifies the common scheme in which the signed payload is the
-// Unix timestamp, a ".", and the body. It first checks that timestamp is within
-// the configured tolerance of now (unless the tolerance is <= 0), then verifies
-// sigHex against "<unix>." + body.
+// Unix timestamp, a ".", and the body. If v has no secret it returns
+// [ErrSignatureMismatch]. Otherwise it first checks that timestamp is within the
+// configured tolerance of now (unless the tolerance is <= 0) and returns
+// [ErrTimestampOutsideTolerance] if it is not, whether or not sigHex is valid. It
+// then verifies sigHex against "<unix>." + body and returns ErrSignatureMismatch
+// if it does not match.
+//
+// The signed timestamp is in whole seconds. If a sender signs Unix milliseconds,
+// check the window in the caller and pass the signed payload to [Verifier.Verify].
 func (v *Verifier) VerifyTimestamp(body []byte, timestamp, now time.Time, sigHex string) error {
-	if v.tolerance > 0 {
-		diff := now.Sub(timestamp)
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff > v.tolerance {
-			return ErrTimestampOutsideTolerance
-		}
+	if len(v.secret) == 0 {
+		return ErrSignatureMismatch
+	}
+	// Sub saturates at the minimum Duration for a far-future timestamp. Abs handles
+	// that value; negating it would overflow and pass the check.
+	if v.tolerance > 0 && now.Sub(timestamp).Abs() > v.tolerance {
+		return ErrTimestampOutsideTolerance
 	}
 	h := hmac.New(sha256.New, v.secret)
 	h.Write([]byte(strconv.FormatInt(timestamp.Unix(), 10)))
