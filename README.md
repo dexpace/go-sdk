@@ -45,7 +45,7 @@ standard library.
 
 | Package | Responsibility |
 |---|---|
-| [`pipeline`](./pipeline) | The `Policy` / `Transporter` contract and the `Pipeline` that runs an ordered policy chain over an `*http.Request`. `Request.Next` advances the chain; `Request.RewindBody` replays the body for retries. |
+| [`pipeline`](./pipeline) | The `Policy` / `Transporter` contract and the `Pipeline` that runs an ordered policy chain over an `*http.Request`. `Pipeline.Do` leaves the caller's request untouched and always closes its body; `Request.Next` isolates each step and retry attempt and auto-closes/rewinds on repeat calls. |
 | [`transport`](./transport) | The default `net/http`-backed `Transporter` that terminates a pipeline. Keeps credentials on their origin when a redirect leaves it, and refuses HTTPS downgrades. |
 | [`retry`](./retry) | Retry policy — exponential backoff with full jitter, `Retry-After`, body rewind. |
 | [`idempotency`](./idempotency) | Idempotency-key policy (default-on for POST). |
@@ -79,7 +79,9 @@ every attempt and logging records each attempt. Build a custom order directly
 with `pipeline.New(transport, policies...)` when you need something else.
 
 An `Idempotency-Key` is sent on POST requests by default (disable with
-`WithoutIdempotency`); `WithDate` is opt-in.
+`WithoutIdempotency`); because `Client.Do` never mutates the caller's request,
+re-sending the same failed `*http.Request` mints a fresh key unless you set
+`Idempotency-Key` on the request yourself. `WithDate` is opt-in.
 
 By default `Client.Do` follows `net/http` semantics, where a non-2xx status is
 not an error. `WithErrors` opts into the typed error model: `Client.Do` then

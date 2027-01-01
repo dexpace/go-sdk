@@ -47,14 +47,21 @@ func New(transport Transporter, policies ...Policy) Pipeline {
 
 // Do sends req through the pipeline and returns the transport's response. The
 // caller owns the returned response body and must close it.
+//
+// Do never mutates req (its Header, URL, Body, and other fields remain as the
+// caller passed them), and it accepts a request with a nil Header. Like
+// http.Client.Do, Do always closes req.Body before returning — even when a
+// policy fails, short-circuits, or the pipeline is its zero value.
 func (p Pipeline) Do(req *http.Request) (*http.Response, error) {
 	if req == nil {
 		return nil, errors.New("pipeline: Do called with a nil request")
 	}
+	state := &callState{unclosedBody: req.Body}
+	defer state.closeBody()
 	if len(p.policies) == 0 {
 		return nil, errors.New("pipeline: Do called on a zero-value Pipeline; build it with New")
 	}
-	r := &Request{req: req, policies: p.policies, values: make(map[any]any)}
+	r := &Request{req: req, policies: p.policies, call: state}
 	return r.Next()
 }
 
@@ -65,5 +72,8 @@ type transportPolicy struct {
 }
 
 func (t transportPolicy) Do(req *Request) (*http.Response, error) {
+	if req.call != nil {
+		req.call.unclosedBody = nil
+	}
 	return t.transport.Do(req.Raw())
 }

@@ -67,9 +67,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for every credential it has seen. Tokens without an expiry are still kept.
 - `transport`, `pipeline`: an `*http.Client` is copied when it is passed in. It is never
   modified, and changes made to its fields afterwards have no effect.
+- `pipeline`: `Pipeline.Do` no longer mutates the caller's `*http.Request` (`Header`, `URL`,
+  `Body`, `TransferEncoding`, and other fields stay as passed, and a nil `Header` is accepted).
+  `Request.Next` hands every downstream policy and retry attempt an isolated copy of the
+  request and its pipeline values, while sharing `Trailer` so streaming callers can still
+  populate trailers while reading the request body.
+  - Re-sending the same failed `*http.Request` object now receives a new `Idempotency-Key`
+    instead of reusing the previous call's key by accident; set `Idempotency-Key` on the
+    request yourself when manual re-sends must share a key.
+- `pipeline`: calling `Request.Next` more than once now automatically closes the previous
+  response's `Body` (even if rewinding fails) and rewinds the request body unless
+  `Request.RewindBody` was already called since the previous `Next`. Policies that close a
+  response body themselves before calling `Next` again should set `resp.Body = nil` (as
+  `retry.Policy` now does) so the body is not closed twice; `auth.DigestAuthPolicy` now relies
+  on `Request.Next` to close the 401 response body once.
 
 ### Fixed
 
+- `pipeline`: `Pipeline.Do` now always closes `req.Body` before returning (matching
+  `http.Client.Do`), including on zero-value pipelines, policy short-circuits, policy errors
+  before the transport is reached, and rewound bodies that never reach the transport, without
+  double-closing bodies handed to the transport.
+- `pipeline`, `retry`, `auth`: retry attempts no longer share request headers or pipeline
+  values, so retries stamp a fresh `Date` header, inject each attempt's own W3C `traceparent`,
+  advance Digest authentication's nonce count (`nc`), avoid duplicating `http.Client.Jar`
+  cookies, and do not re-send a POST with multiple distinct idempotency keys if `idempotency`
+  is placed inside `retry`.
+- `pipeline`: `Request.Next` now turns a `(nil, nil)` return from a policy or `Transporter`
+  into an error naming its concrete type, and replaces a nil `resp.Body` with `http.NoBody`.
 - `retry`: a redirect refused by `http.Client.CheckRedirect` is no longer retried. A
   redirect loop sends 10 requests instead of 40.
 

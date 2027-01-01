@@ -13,17 +13,20 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dexpace "github.com/dexpace/go-sdk"
 	"github.com/dexpace/go-sdk/auth"
 	"github.com/dexpace/go-sdk/config"
 	"github.com/dexpace/go-sdk/httperr"
+	"github.com/dexpace/go-sdk/idempotency"
 	"github.com/dexpace/go-sdk/instrumentation"
 	"github.com/dexpace/go-sdk/pipeline"
 	"github.com/dexpace/go-sdk/retry"
@@ -895,4 +898,317 @@ func TestWithConfigAppliesHTTPTimeout(t *testing.T) {
 		_ = resp.Body.Close()
 		t.Fatal("expected a timeout error from the 30ms DEXPACE_HTTP_TIMEOUT")
 	}
+}
+
+func TestDoLeavesTheRequestAlone(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reused POST request gets distinct keys and never leaks tenant headers", func(t *testing.T) {
+		t.Parallel()
+
+		var idem, keys []string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			idem = append(idem, r.Header.Get("Idempotency-Key"))
+			keys = append(keys, r.Header.Get("X-Api-Key"))
+		}))
+		t.Cleanup(srv.Close)
+
+		req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("{}"))
+		for _, tenant := range []string{"tenant-a", "tenant-b"} {
+			client := dexpace.New(dexpace.WithTransport(srv.Client()), dexpace.WithAPIKey("X-Api-Key", tenant))
+			req.Body, _ = req.GetBody()
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = resp.Body.Close() })
+		}
+		if idem[0] == "" || idem[1] == "" || idem[0] == idem[1] {
+			t.Errorf("two calls sent Idempotency-Key %q and %q, want distinct non-empty keys", idem[0], idem[1])
+		}
+		if keys[0] != "tenant-a" || keys[1] != "tenant-b" {
+			t.Errorf("sent API keys = %q, want [tenant-a tenant-b]", keys)
+		}
+		if len(req.Header) != 0 {
+			t.Errorf("the caller's request gained %d headers: %v", len(req.Header), req.Header)
+		}
+	})
+
+	t.Run("request with nil Header succeeds and keeps Header nil", func(t *testing.T) {
+		t.Parallel()
+
+		var captured *http.Request
+		u, err := url.Parse("https://api.example.test/v1")
+		if err != nil {
+			t.Fatalf("parse url: %v", err)
+		}
+		client := dexpace.New(
+			dexpace.WithTransport(captureTransport(&captured)),
+			dexpace.WithAPIKey("X-Api-Key", "secret"),
+			dexpace.WithDate(),
+		)
+		req := &http.Request{Method: http.MethodPost, URL: u}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if req.Header != nil {
+			t.Fatalf("caller req.Header = %v, want nil", req.Header)
+		}
+		if captured.Header.Get("X-Api-Key") != "secret" {
+			t.Errorf("transport X-Api-Key = %q, want \"secret\"", captured.Header.Get("X-Api-Key"))
+		}
+		if captured.Header.Get("Idempotency-Key") == "" {
+			t.Error("transport missing Idempotency-Key")
+		}
+	})
+}
+
+type seqTracer struct{ n byte }
+
+func (tr *seqTracer) StartSpan(ctx context.Context, _ string) (context.Context, instrumentation.Span) {
+	tr.n++
+	return ctx, seqSpan{tr.n}
+}
+
+type seqSpan struct{ id byte }
+
+func (seqSpan) SetAttributes(...instrumentation.Attr) {}
+func (seqSpan) RecordError(error)                     {}
+func (seqSpan) End()                                  {}
+func (s seqSpan) Context() instrumentation.SpanContext {
+	return instrumentation.SpanContext{TraceID: [16]byte{1}, SpanID: [8]byte{s.id}}
+}
+
+func TestAttemptsDoNotShareHeaders(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var dates, parents []string
+		tr := transporterFunc(func(r *http.Request) (*http.Response, error) {
+			dates = append(dates, r.Header.Get("Date"))
+			parents = append(parents, r.Header.Get("Traceparent"))
+			if len(dates) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Retry-After": {"1"}},
+					Body:       http.NoBody,
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       http.NoBody,
+				Request:    r,
+			}, nil
+		})
+
+		client := dexpace.New(
+			dexpace.WithTransport(tr),
+			dexpace.WithDate(),
+			dexpace.WithTracing(&seqTracer{}),
+		)
+		req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+
+		if len(dates) != 2 {
+			t.Fatalf("attempts = %d, want 2", len(dates))
+		}
+		if dates[0] == dates[1] {
+			t.Errorf("retry repeated first Date %q", dates[0])
+		}
+		if parents[0] == parents[1] {
+			t.Errorf("retry repeated first traceparent %q", parents[0])
+		}
+		if len(req.Header) != 0 {
+			t.Errorf("caller request gained headers: %v", req.Header)
+		}
+	})
+}
+
+func TestRetryDoesNotDuplicateJarCookies(t *testing.T) {
+	t.Parallel()
+
+	var cookieHeaders [][]string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookieHeaders = append(cookieHeaders, slices.Clone(r.Header.Values("Cookie")))
+		if len(cookieHeaders) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	jar.SetCookies(u, []*http.Cookie{{
+		Name:     "session",
+		Value:    "abc",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}})
+
+	httpClient := srv.Client()
+	httpClient.Jar = jar
+
+	client := dexpace.New(
+		dexpace.WithTransport(httpClient),
+		dexpace.WithRetry(retry.Options{MaxRetries: 2, BaseDelay: time.Microsecond, MaxDelay: time.Millisecond}),
+	)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+
+	if len(cookieHeaders) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(cookieHeaders))
+	}
+	want := []string{"session=abc"}
+	for i, got := range cookieHeaders {
+		if !slices.Equal(got, want) {
+			t.Errorf("attempt %d Cookie header = %q, want %q", i+1, got, want)
+		}
+	}
+	if len(req.Header) != 0 {
+		t.Errorf("caller request gained headers: %v", req.Header)
+	}
+}
+
+type failingTokenCred struct{}
+
+func (failingTokenCred) GetToken(context.Context, auth.TokenRequestOptions) (auth.AccessToken, error) {
+	return auth.AccessToken{}, errors.New("no token")
+}
+
+func TestBodyIsClosedOnEarlyFailure(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		opts    []dexpace.Option
+		wantErr bool
+	}{
+		{
+			name:   "token fetch failure",
+			method: http.MethodPut,
+			target: "https://api.test/",
+			opts: []dexpace.Option{
+				dexpace.WithCredential(failingTokenCred{}),
+				dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+			},
+			wantErr: true,
+		},
+		{
+			name:   "insecure transport refusal",
+			method: http.MethodPut,
+			target: "http://api.test/",
+			opts: []dexpace.Option{
+				dexpace.WithAPIKey("X-Api-Key", "secret"),
+				dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+			},
+			wantErr: true,
+		},
+		{
+			name:   "idempotency key generation failure",
+			method: http.MethodPost,
+			target: "https://api.test/",
+			opts: []dexpace.Option{
+				dexpace.WithIdempotency(idempotency.Options{
+					NewKey: func() (string, error) { return "", errors.New("rng failure") },
+				}),
+				dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+			},
+			wantErr: true,
+		},
+		{
+			name:   "policy short-circuit",
+			method: http.MethodPut,
+			target: "https://api.test/",
+			opts: []dexpace.Option{
+				dexpace.WithPolicyBefore(pipeline.StageRetry, pipeline.PolicyFunc(func(r *pipeline.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r.Raw()}, nil
+				})),
+				dexpace.WithRetry(retry.Options{MaxRetries: -1}),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pr, pw := io.Pipe()
+			done := make(chan struct{})
+			go func() {
+				_, _ = pw.Write([]byte("upload"))
+				close(done)
+			}()
+
+			client := dexpace.New(tc.opts...)
+			req, _ := http.NewRequest(tc.method, tc.target, pr)
+			resp, err := client.Do(req)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("want an error")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Do: %v", err)
+				}
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Error("the goroutine feeding the upload is still blocked")
+			}
+		})
+	}
+}
+
+func TestMissingResponseIsAnError(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("panic: %v", r)
+			}
+		}()
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		broken := pipeline.PolicyFunc(func(*pipeline.Request) (*http.Response, error) { return nil, nil })
+		req, _ := http.NewRequest(http.MethodGet, "https://api.test/", nil)
+		_, err := dexpace.New(
+			dexpace.WithLogging(logger),
+			dexpace.WithPolicies(broken),
+		).Do(req)
+		if err == nil {
+			t.Fatal("want an error that names the policy")
+		}
+		if !strings.Contains(err.Error(), "PolicyFunc") {
+			t.Fatalf("err = %v, want error naming PolicyFunc", err)
+		}
+	})
 }
