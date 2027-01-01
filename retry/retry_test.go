@@ -198,15 +198,52 @@ func TestDoesNotRetryUnkeyedPost(t *testing.T) {
 func TestRetriesKeyedPost(t *testing.T) {
 	t.Parallel()
 
-	var calls int
-	pl := pipeline.New(countingTransport(&calls),
+	var keys []string
+	tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
+		keys = append(keys, req.Header.Get("Idempotency-Key"))
+		return nil, errors.New("dial tcp: connection refused")
+	})
+	pl := pipeline.New(tr,
+		idempotency.NewPolicy(idempotency.Options{}),
+		retry.NewPolicy(retry.Options{MaxRetries: 2, BaseDelay: 1, MaxDelay: 1}))
+	req, _ := http.NewRequest(http.MethodPost, "https://example.test/", nil)
+	_, _ = pl.Do(req)
+
+	if len(keys) != 3 { // POST is retry-safe because it carries an idempotency key
+		t.Fatalf("keyed POST attempts = %d, want 3", len(keys))
+	}
+	if keys[0] == "" {
+		t.Fatal("first attempt missing Idempotency-Key")
+	}
+	for i, k := range keys[1:] {
+		if k != keys[0] {
+			t.Fatalf("attempt %d Idempotency-Key = %q, want %q", i+2, k, keys[0])
+		}
+	}
+	if got := req.Header.Get("Idempotency-Key"); got != "" {
+		t.Fatalf("caller request gained Idempotency-Key = %q", got)
+	}
+}
+
+func TestMisorderedIdempotencyInsideRetryDoesNotSendMultipleKeys(t *testing.T) {
+	t.Parallel()
+
+	var keys []string
+	tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
+		keys = append(keys, req.Header.Get("Idempotency-Key"))
+		return nil, errors.New("dial tcp: connection refused")
+	})
+	// Deliberately misordered (retry before idempotency): values and headers set
+	// by an inner policy must not leak back to retry and cause a POST to go out
+	// with multiple distinct idempotency keys.
+	pl := pipeline.New(tr,
 		retry.NewPolicy(retry.Options{MaxRetries: 2, BaseDelay: 1, MaxDelay: 1}),
 		idempotency.NewPolicy(idempotency.Options{}))
 	req, _ := http.NewRequest(http.MethodPost, "https://example.test/", nil)
 	_, _ = pl.Do(req)
 
-	if calls != 3 { // POST is now retry-safe because it carries an idempotency key
-		t.Fatalf("keyed POST attempts = %d, want 3", calls)
+	if len(keys) != 1 {
+		t.Fatalf("POST attempts with idempotency inside retry = %d (keys=%v), want 1", len(keys), keys)
 	}
 }
 
@@ -263,8 +300,8 @@ func TestKeyedPostWithNonReplayableBodyIsNotRetried(t *testing.T) {
 
 	var calls int
 	pl := pipeline.New(countingTransport(&calls),
-		retry.NewPolicy(retry.Options{MaxRetries: 2, BaseDelay: 1, MaxDelay: 1}),
-		idempotency.NewPolicy(idempotency.Options{}))
+		idempotency.NewPolicy(idempotency.Options{}),
+		retry.NewPolicy(retry.Options{MaxRetries: 2, BaseDelay: 1, MaxDelay: 1}))
 	// An io.NopCloser body has no GetBody, so net/http cannot replay it.
 	req, _ := http.NewRequest(http.MethodPost, "https://example.test/",
 		io.NopCloser(strings.NewReader("body")))
@@ -272,8 +309,64 @@ func TestKeyedPostWithNonReplayableBodyIsNotRetried(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error: a non-replayable body must block retry even with an idempotency key")
 	}
+	if !strings.Contains(err.Error(), "not replayable") {
+		t.Fatalf("err = %v, want non-replayable rewind error", err)
+	}
 	if calls != 1 {
 		t.Fatalf("transport calls = %d, want 1 (retry blocked by non-replayable body)", calls)
+	}
+}
+
+type closeCountBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (b *closeCountBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestRetryClosesDiscardedResponseOnce(t *testing.T) {
+	t.Parallel()
+
+	b1 := &closeCountBody{Reader: strings.NewReader("err-1")}
+	b2 := &closeCountBody{Reader: strings.NewReader("err-2")}
+	b3 := &closeCountBody{Reader: strings.NewReader("ok")}
+	bodies := []*closeCountBody{b1, b2, b3}
+
+	var calls int
+	tr := transporterFunc(func(req *http.Request) (*http.Response, error) {
+		i := calls
+		calls++
+		code := http.StatusServiceUnavailable
+		if i == 2 {
+			code = http.StatusOK
+		}
+		return &http.Response{
+			StatusCode: code,
+			Header:     http.Header{},
+			Body:       bodies[i],
+			Request:    req,
+		}, nil
+	})
+
+	pl := pipeline.New(tr, retry.NewPolicy(fastOptions(3)))
+	req, _ := http.NewRequest(http.MethodGet, "https://example.test/", nil)
+	resp, err := pl.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+
+	if got := b1.closes.Load(); got != 1 {
+		t.Errorf("attempt 1 response body closed %d times, want 1", got)
+	}
+	if got := b2.closes.Load(); got != 1 {
+		t.Errorf("attempt 2 response body closed %d times, want 1", got)
+	}
+	if got := b3.closes.Load(); got != 0 {
+		t.Errorf("final response body closed %d times before caller close, want 0", got)
 	}
 }
 

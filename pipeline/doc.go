@@ -6,12 +6,20 @@
 // *http.Request and terminates in a [Transporter] that performs the network
 // round-trip.
 //
-// A policy receives a [Request], may inspect or mutate the underlying
+// A policy receives a [Request], may inspect or mutate its copy of the
 // *http.Request, and then calls [Request.Next] to invoke the rest of the chain.
 // Returning without calling Next short-circuits the pipeline — useful for cache
-// hits or fast-fail validation. Because Next can be called more than once, a
-// policy can implement retries by rewinding the body with [Request.RewindBody]
-// between attempts.
+// hits or fast-fail validation. [Pipeline.Do] never mutates the caller's
+// *http.Request and always closes its Body before returning, matching
+// http.Client.Do.
+//
+// Each call to [Request.Next] hands the downstream chain an isolated copy of
+// the request and its values, so policies and retry attempts cannot leak headers
+// or values into the caller's request or sibling attempts. Calling Next more
+// than once automatically closes the previous response body and rewinds the
+// request body (unless [Request.RewindBody] was already called). Next also
+// turns a (nil, nil) return from a policy or transport into an error naming its
+// concrete type and replaces a nil response Body with [http.NoBody].
 //
 // The design intentionally leans on the standard library: requests and responses
 // are net/http types, and *http.Client satisfies [Transporter] directly (or

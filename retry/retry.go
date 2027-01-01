@@ -225,12 +225,16 @@ func retryAfter(resp *http.Response) (time.Duration, bool) {
 	return 0, false
 }
 
+// drainAndClose discards a bounded amount of the response body, closes it so
+// the connection is released before backoff, and clears resp.Body so the next
+// call to Request.Next does not close it a second time.
 func drainAndClose(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainLimit))
 	_ = resp.Body.Close()
+	resp.Body = nil
 }
 
 // sleep waits for d, returning early with the context error if ctx is cancelled.

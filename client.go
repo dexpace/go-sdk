@@ -164,6 +164,11 @@ func New(opts ...Option) *Client {
 
 // Do sends req through the pipeline and returns the response. The caller owns
 // the response body and must close it.
+//
+// Do never mutates req and always closes req.Body before returning, matching
+// http.Client.Do. Because the idempotency policy no longer writes back into
+// req, re-sending the same failed *http.Request mints a new Idempotency-Key
+// unless the caller sets one on req beforehand.
 func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	return c.pl.Do(req)
 }

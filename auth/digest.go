@@ -78,8 +78,9 @@ func (p *DigestAuthPolicy) Do(req *pipeline.Request) (*http.Response, error) {
 		drainClose(resp)
 		return nil, herr
 	}
-	drainClose(resp)
 	raw.Header.Set(header.Authorization, hdr)
+	// req.Next() closes the 401 response body before sending the retry and skips
+	// a second GetBody call because RewindBody already succeeded above.
 	return req.Next()
 }
 
@@ -292,8 +293,9 @@ func randomCnonce() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// drainClose discards a bounded amount of the response body and closes it, so the
-// underlying keep-alive connection can be reused for the retry.
+// drainClose drains a bounded amount of a 401 response body and closes it
+// before returning an error, so the underlying keep-alive connection can be
+// reused.
 func drainClose(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
